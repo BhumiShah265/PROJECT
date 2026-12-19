@@ -2217,7 +2217,7 @@ with tab_test:
 
             with st.expander("Normalized Text & Extracted Attributes", expanded=True):
                 st.code(eval_res.normalized_text or "(empty)", language="text")
-                st.caption(f"**Extracted attributes:** {eval_res.extracted_attributes.summary()}")
+                st.caption(f"**Extracted attributes:** {eval_res.extracted_attributes.format_summary()}")
 
             st.markdown('<div class="sec-title">Top Candidate Groups</div>', unsafe_allow_html=True)
             if eval_res.candidate_groups_df.empty:
