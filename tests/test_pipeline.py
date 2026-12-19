@@ -9,9 +9,9 @@ import pytest
 
 from src.attributes import ProductAttributes, extract_attributes
 from src.clusterer import cluster_listings
-from src.evaluation import compute_pairwise_metrics
+from src.evaluation import compute_hybrid_vs_raw_tfidf, compute_pairwise_metrics, inspect_pair_with_pipeline
 from src.normalizer import build_brand_typo_map, normalize_listing_fields
-from src.pipeline import run_pipeline
+from src.pipeline import evaluate_new_listing, run_pipeline
 from src.scorer import PairScore, score_candidate_pairs
 
 
@@ -195,3 +195,184 @@ def test_pairwise_evaluation_metrics():
     assert metrics["pairwise_precision"] == pytest.approx(0.5)
     assert metrics["pairwise_recall"] == pytest.approx(1.0)
     assert metrics["pairwise_f1"] == pytest.approx(2 / 3, abs=1e-4)
+
+
+def test_empty_and_zero_candidate_datasets():
+    empty_df = pd.DataFrame(
+        columns=["id", "seller", "brand", "category", "title", "details", "price"]
+    )
+    empty_res = run_pipeline(empty_df)
+    assert empty_res.summary["total_listings"] == 0
+    assert empty_res.summary["distinct_product_groups"] == 0
+    assert empty_res.summary["avg_confidence_all_groups"] is None
+    assert empty_res.summary["avg_confidence_multi_groups"] is None
+    assert empty_res.groups_df.empty
+    assert empty_res.match_results_df.empty
+    assert empty_res.group_summary_df.empty
+    assert empty_res.pair_scores_df.empty
+
+    zero_cand_df = pd.DataFrame(
+        [
+            {
+                "id": "S-1",
+                "seller": "A",
+                "brand": "BrandOne",
+                "category": "Audio",
+                "title": "BrandOne Earbuds X1",
+                "details": "Black",
+                "price": 1999,
+            },
+            {
+                "id": "S-2",
+                "seller": "B",
+                "brand": "BrandTwo",
+                "category": "Mobiles",
+                "title": "BrandTwo Phone Y2 8GB 128GB",
+                "details": "Blue",
+                "price": 14999,
+            },
+        ]
+    )
+    zc_res = run_pipeline(zero_cand_df)
+    assert zc_res.summary["total_listings"] == 2
+    assert zc_res.summary["distinct_product_groups"] == 2
+    assert zc_res.summary["candidate_pairs_evaluated"] == 0
+    assert zc_res.summary["avg_confidence_multi_groups"] is None
+    assert zc_res.summary["avg_confidence_all_groups"] == pytest.approx(1.0)
+    assert zc_res.pair_scores_df.empty
+
+
+def test_evaluate_new_listing_outcomes():
+    catalog = pd.DataFrame(
+        [
+            {
+                "id": "C-1",
+                "seller": "DealsHub",
+                "brand": "Auralis",
+                "category": "Audio",
+                "title": "Auralis Buds 4 Wireless Earbuds | Original | Sealed Pack",
+                "details": "Lavender",
+                "price": 1859,
+            },
+            {
+                "id": "C-2",
+                "seller": "MegaMart",
+                "brand": "Auralis",
+                "category": "Audio",
+                "title": "Auralis Buds 4 Wireless Earbuds - Lavender",
+                "details": "Sealed Pack",
+                "price": 1899,
+            },
+        ]
+    )
+    cat_res = run_pipeline(catalog)
+    original_groups = cat_res.groups_df.copy()
+
+    # Exact match with existing group
+    match_eval = evaluate_new_listing(
+        catalog_df=catalog,
+        title="Auralis Buds 4 Wireless Earbuds (Lavender)",
+        brand="Auralis",
+        category="Audio",
+        specifications="Sealed Pack",
+        price=1829,
+        catalog_result=cat_res,
+    )
+    assert match_eval.outcome == "Match"
+    assert match_eval.suggested_group_id == "G-001"
+    assert not match_eval.candidate_groups_df.empty
+
+    # Conflict blocked (Certified Renewed vs Standard) -> New Product
+    conflict_eval = evaluate_new_listing(
+        catalog_df=catalog,
+        title="Auralis Buds 4 Wireless Earbuds Certified Renewed",
+        brand="Auralis",
+        category="Audio",
+        specifications="Lavender",
+        price=1199,
+        catalog_result=cat_res,
+    )
+    assert conflict_eval.outcome == "New Product"
+    assert conflict_eval.suggested_group_id is None
+    assert (conflict_eval.candidate_groups_df["group_outcome"] == "Conflict (Blocked)").any()
+
+    # Shade alias / unknown attribute -> Review
+    review_eval = evaluate_new_listing(
+        catalog_df=catalog,
+        title="Auralis Buds 4 Wireless Earbuds",
+        brand="Auralis",
+        category="Audio",
+        specifications="",
+        price=1850,
+        catalog_result=cat_res,
+    )
+    assert review_eval.outcome == "Review"
+    assert review_eval.suggested_group_id == "G-001"
+
+    # Catalog groups must remain untouched
+    pd.testing.assert_frame_equal(cat_res.groups_df, original_groups)
+
+
+def test_hybrid_vs_raw_tfidf_comparison():
+    # Empty input returns empty comparison cleanly
+    empty_df = pd.DataFrame(columns=["id", "seller", "brand", "category", "title", "details", "price"])
+    empty_res = run_pipeline(empty_df)
+    empty_comp = compute_hybrid_vs_raw_tfidf(
+        raw_df=empty_df,
+        pair_df=empty_res.pair_scores_df,
+        match_df=empty_res.match_results_df,
+    )
+    assert empty_comp.pairs_df.empty
+    assert empty_comp.rejected_high_tfidf_df.empty
+    assert empty_comp.rescued_low_tfidf_df.empty
+    assert empty_comp.summary["candidate_pairs"] == 0
+
+    # Real dataset dynamically surfaces both high-TF-IDF conflicts and low-TF-IDF matches
+    raw_df = pd.read_csv(Path("data/listings.csv"))
+    res = run_pipeline(raw_df)
+    comp = compute_hybrid_vs_raw_tfidf(
+        raw_df=raw_df,
+        pair_df=res.pair_scores_df,
+        match_df=res.match_results_df,
+        match_threshold=0.72,
+        raw_high_cutoff=0.50,
+        raw_low_cutoff=0.55,
+    )
+    assert comp.summary["candidate_pairs"] == len(res.pair_scores_df)
+    assert not comp.rejected_high_tfidf_df.empty
+    assert (comp.rejected_high_tfidf_df["is_conflict"]).all()
+    assert (comp.rejected_high_tfidf_df["raw_tfidf"] >= 0.50).all()
+
+    assert not comp.rescued_low_tfidf_df.empty
+    assert (comp.rescued_low_tfidf_df["same_group"]).all()
+    assert (comp.rescued_low_tfidf_df["raw_tfidf"] < 0.55).all()
+    assert (comp.rescued_low_tfidf_df["attr_match_ratio"] > 0).all()
+
+
+def test_original_dataset_produces_168_groups_and_pair_inspector_helper():
+    raw_df = pd.read_csv(Path("data/listings.csv"))
+    res = run_pipeline(raw_df)
+    assert res.summary["total_listings"] == 500
+    assert res.summary["distinct_product_groups"] == 168
+
+    # Verify the existing matching functions used by Pair Inspector produce expected conflict & match
+    by_id = raw_df.set_index("id")
+    conflict_insp = inspect_pair_with_pipeline(
+        catalog_df=raw_df,
+        listing_a=by_id.loc["L-003"].to_dict(),
+        listing_b=by_id.loc["L-004"].to_dict(),
+        match_threshold=0.72,
+    )
+    assert conflict_insp["passes_blocking"] is True
+    assert conflict_insp["pair_score"].is_conflict is True
+    assert conflict_insp["pair_score"].is_match is False
+
+    match_insp = inspect_pair_with_pipeline(
+        catalog_df=raw_df,
+        listing_a=by_id.loc["L-004"].to_dict(),
+        listing_b=by_id.loc["L-143"].to_dict(),
+        match_threshold=0.72,
+    )
+    assert match_insp["passes_blocking"] is True
+    assert match_insp["pair_score"].is_conflict is False
+    assert match_insp["pair_score"].is_match is True

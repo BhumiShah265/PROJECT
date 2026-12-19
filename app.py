@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import html
 import io
 import re
@@ -12,7 +13,10 @@ import altair as alt
 import pandas as pd
 import streamlit as st
 
-from src.pipeline import REQUIRED_COLUMNS, PipelineResult, run_pipeline
+from src.attributes import ProductAttributes
+from src.evaluation import HybridComparisonResult, compute_hybrid_vs_raw_tfidf, inspect_pair_with_pipeline
+from src.pipeline import REQUIRED_COLUMNS, PipelineResult, evaluate_new_listing, run_pipeline
+from src.scorer import PairScore
 
 # ---------------------------------------------------------------------------
 # Page Config & Design Tokens
@@ -430,6 +434,87 @@ section[data-testid="stSidebar"] .block-container {
     font-size: 0.85rem;
     margin-bottom: 0.85rem;
 }
+.callout-success {
+    background: #ECFDF5;
+    border: 1px solid #A7F3D0;
+    border-left: 4px solid #16A34A;
+    border-radius: 10px;
+    padding: 0.78rem 1rem;
+    color: #065F46;
+    font-size: 0.86rem;
+    margin-bottom: 0.85rem;
+}
+.outcome-banner {
+    border-radius: 12px;
+    padding: 0.95rem 1.15rem;
+    margin: 0.5rem 0 0.85rem 0;
+    border: 1px solid #E2E8F0;
+}
+.outcome-match { background: #ECFDF5; border-color: #A7F3D0; border-left: 5px solid #16A34A; color: #065F46; }
+.outcome-review { background: #FFFBEB; border-color: #FDE68A; border-left: 5px solid #D97706; color: #78350F; }
+.outcome-reject { background: #FEF2F2; border-color: #FECACA; border-left: 5px solid #DC2626; color: #7F1D1D; }
+.outcome-new { background: #EEF2FF; border-color: #C7D2FE; border-left: 5px solid #4F46E5; color: #1E1B4B; }
+.outcome-title { font-size: 1.05rem; font-weight: 800; margin-bottom: 0.2rem; }
+.outcome-reason { font-size: 0.86rem; line-height: 1.45; }
+.attr-cmp-grid {
+    display: grid;
+    grid-template-columns: 140px 1fr 1fr 125px;
+    gap: 0.45rem 0.65rem;
+    align-items: center;
+    padding: 0.55rem 0.8rem;
+    border-radius: 10px;
+    margin-bottom: 0.35rem;
+    font-size: 0.82rem;
+    border: 1px solid #E2E8F0;
+}
+.attr-cmp-match { background: #ECFDF5; border-color: #A7F3D0; color: #065F46; }
+.attr-cmp-conflict { background: #FEF2F2; border-color: #FECACA; color: #991B1B; }
+.attr-cmp-missing { background: #FFFBEB; border-color: #FDE68A; color: #92400E; }
+.attr-cmp-none { background: #F8FAFC; border-color: #E2E8F0; color: #64748B; }
+.attr-cmp-name { font-weight: 700; text-transform: uppercase; font-size: 0.72rem; letter-spacing: 0.04em; }
+.attr-cmp-badge {
+    display: inline-block;
+    text-align: center;
+    padding: 0.14rem 0.5rem;
+    border-radius: 999px;
+    font-size: 0.7rem;
+    font-weight: 700;
+}
+.badge-match { background: #DCFCE7; color: #166534; border: 1px solid #86EFAC; }
+.badge-conflict { background: #FEE2E2; color: #991B1B; border: 1px solid #FCA5A5; }
+.badge-missing { background: #FEF3C7; color: #92400E; border: 1px solid #FCD34D; }
+.badge-none { background: #F1F5F9; color: #64748B; border: 1px solid #CBD5E1; }
+.sys-flow-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+    gap: 0.65rem;
+    margin: 0.6rem 0 1rem 0;
+}
+.sys-flow-step {
+    background: #FFFFFF;
+    border: 1px solid #E2E8F0;
+    border-top: 3px solid #4F46E5;
+    border-radius: 11px;
+    padding: 0.78rem 0.88rem;
+    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
+}
+.sys-flow-num { font-size: 0.66rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: #4F46E5; }
+.sys-flow-name { font-size: 0.88rem; font-weight: 700; color: #0F172A; margin: 0.15rem 0 0.28rem 0; }
+.sys-flow-desc { font-size: 0.76rem; color: #475569; line-height: 1.38; }
+.scope-chip {
+    display: inline-flex;
+    align-items: center;
+    padding: 0.2rem 0.6rem;
+    border-radius: 8px;
+    font-size: 0.74rem;
+    font-weight: 600;
+    background: #F1F5F9;
+    color: #334155;
+    border: 1px solid #CBD5E1;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    margin-right: 0.35rem;
+    margin-bottom: 0.35rem;
+}
 
 /* Tab Bar styling */
 div[data-baseweb="tab-list"] {
@@ -634,8 +719,11 @@ def _extract_attr_chips(members: pd.DataFrame) -> str:
 
 def _extract_conflict_types(pair_df: pd.DataFrame) -> pd.DataFrame:
     """Count blocked conflict occurrences by attribute type."""
+    if pair_df.empty or "is_conflict" not in pair_df.columns or "conflicts" not in pair_df.columns:
+        return pd.DataFrame(columns=["attribute", "blocked_pairs"])
+    conflict_mask = pair_df["is_conflict"].fillna(False).astype(bool)
     counts: Counter[str] = Counter()
-    for text in pair_df.loc[pair_df["is_conflict"], "conflicts"].dropna().astype(str):
+    for text in pair_df.loc[conflict_mask, "conflicts"].dropna().astype(str):
         for part in text.split(";"):
             part = part.strip()
             if not part:
@@ -654,17 +742,50 @@ def _extract_conflict_types(pair_df: pd.DataFrame) -> pd.DataFrame:
     )
 
 
+def _fmt_pct_or_na(val: float | None, decimals: int = 1) -> str:
+    if val is None or pd.isna(val):
+        return "N/A"
+    return f"{float(val) * 100.0:.{decimals}f}%"
+
+
 @st.cache_data(show_spinner="Running hybrid entity resolution pipeline...")
 def execute_pipeline_cached(
     df_json: str,
     match_threshold: float,
     review_threshold: float,
 ) -> PipelineResult:
-    df = pd.read_json(io.StringIO(df_json), orient="records")
+    # Support both "split" (dict JSON) and legacy "records" (list JSON) payloads
+    # to avoid AttributeError during live reloads or stale cached calls.
+    orient = "records" if df_json.lstrip().startswith("[") else "split"
+    df = pd.read_json(io.StringIO(df_json), orient=orient)
     return run_pipeline(
         df=df,
         match_threshold=match_threshold,
         review_threshold=review_threshold,
+    )
+
+
+@st.cache_data(show_spinner="Computing raw TF-IDF vs hybrid comparison...")
+def compute_hybrid_comparison_cached(
+    df_json: str,
+    match_threshold: float,
+    review_threshold: float,
+    raw_high_cutoff: float,
+    raw_low_cutoff: float,
+) -> HybridComparisonResult:
+    res = execute_pipeline_cached(
+        df_json=df_json,
+        match_threshold=match_threshold,
+        review_threshold=review_threshold,
+    )
+    raw_df_local = pd.read_json(io.StringIO(df_json), orient="split")
+    return compute_hybrid_vs_raw_tfidf(
+        raw_df=raw_df_local,
+        pair_df=res.pair_scores_df,
+        match_df=res.match_results_df,
+        match_threshold=match_threshold,
+        raw_high_cutoff=raw_high_cutoff,
+        raw_low_cutoff=raw_low_cutoff,
     )
 
 
@@ -944,12 +1065,12 @@ with st.sidebar:
     st.caption(preset_desc)
 
     match_threshold = st.slider(
-        "Merge Confidence Threshold",
+        "Merge Heuristic Threshold",
         min_value=0.50,
         max_value=0.95,
         value=default_merge,
         step=0.01,
-        help="Minimum complete-linkage pairwise confidence required to merge listings.",
+        help="Minimum complete-linkage pairwise heuristic score required to merge listings.",
     )
     review_threshold = st.slider(
         "Review Flag Threshold",
@@ -957,7 +1078,7 @@ with st.sidebar:
         max_value=0.98,
         value=default_review,
         step=0.01,
-        help="Groups with minimum pairwise confidence below this value are flagged for review.",
+        help="Groups with minimum pairwise heuristic score below this value are flagged for review.",
     )
 
     # Pipeline execution happens right after reading controls
@@ -969,8 +1090,12 @@ with st.sidebar:
         else:
             raw_df = load_default_dataset()
 
+        df_json_split = raw_df.to_json(orient="split")
+        dataset_fingerprint = hashlib.sha256(df_json_split.encode("utf-8")).hexdigest()[:10]
+        audit_scope_key = f"{dataset_fingerprint}|m={match_threshold:.2f}|r={review_threshold:.2f}"
+
         result = execute_pipeline_cached(
-            df_json=raw_df.to_json(orient="records"),
+            df_json=df_json_split,
             match_threshold=match_threshold,
             review_threshold=review_threshold,
         )
@@ -1065,7 +1190,7 @@ render_kpi_grid(
         ("Distinct Products", f"{summary['distinct_product_groups']:,}", f"{dedup_pct:.1f}% collapsed", "#0EA5E9"),
         ("Multi-Listing Groups", f"{summary['multi_listing_groups']:,}", f"{summary['listings_in_multi_groups']:,} listings", "#6366F1"),
         ("Singletons", f"{summary['singleton_groups']:,}", "Unique SKUs", "#64748B"),
-        ("Avg Confidence", f"{summary['avg_confidence_multi_groups']:.1%}", f"All: {summary['avg_confidence_all_groups']:.1%}", "#16A34A"),
+        ("Avg Heuristic Score", _fmt_pct_or_na(summary["avg_confidence_multi_groups"]), f"All: {_fmt_pct_or_na(summary['avg_confidence_all_groups'])}", "#16A34A"),
         ("Review Queue", f"{summary['review_flagged_groups']:,}", "For human audit", rev_accent),
     ]
 )
@@ -1073,12 +1198,16 @@ render_kpi_grid(
 # ---------------------------------------------------------------------------
 # Navigation Tabs
 # ---------------------------------------------------------------------------
-tab_explore, tab_review, tab_conflicts, tab_analytics = st.tabs(
+tab_explore, tab_review, tab_conflicts, tab_hybrid, tab_inspector, tab_test, tab_analytics, tab_design = st.tabs(
     [
         f"Explore & Compare ({summary['distinct_product_groups']})",
         f"Review Queue ({summary['review_flagged_groups']})",
         "Conflict Audit",
+        "Why Hybrid Matching?",
+        "Pair Inspector",
+        "Test New Listing",
         "Analytics & Diagnostics",
+        "System Design",
     ]
 )
 
@@ -1109,7 +1238,7 @@ with tab_explore:
     with fr2_c:
         sort_mode = st.selectbox(
             "Sort",
-            ["Largest groups", "Widest price spread", "Lowest confidence", "Group ID"],
+            ["Largest groups", "Widest price spread", "Lowest heuristic score", "Group ID"],
             label_visibility="collapsed",
         )
 
@@ -1145,7 +1274,7 @@ with tab_explore:
         filtered = filtered.sort_values(["listing_count", "group_id"], ascending=[False, True])
     elif sort_mode == "Widest price spread":
         filtered = filtered.sort_values(["price_spread_pct", "listing_count"], ascending=[False, False])
-    elif sort_mode == "Lowest confidence":
+    elif sort_mode == "Lowest heuristic score":
         filtered = filtered.sort_values(["confidence", "group_id"], ascending=[True, True])
     else:
         filtered = filtered.sort_values("group_id", ascending=True)
@@ -1174,7 +1303,7 @@ with tab_explore:
             "min_price": st.column_config.NumberColumn("Min ₹", format="₹%,.0f", width=82),
             "max_price": st.column_config.NumberColumn("Max ₹", format="₹%,.0f", width=82),
             "price_spread_pct": st.column_config.NumberColumn("Spread", format="%.1f%%", width=74),
-            "confidence": st.column_config.ProgressColumn("Conf.", min_value=0.0, max_value=1.0, format="%.2f", width=110),
+            "confidence": st.column_config.ProgressColumn("Score", min_value=0.0, max_value=1.0, format="%.2f", width=110),
             "needs_review": st.column_config.CheckboxColumn("Audit", width=55),
         },
     )
@@ -1210,33 +1339,45 @@ with tab_review:
         '<div class="callout-warn">'
         '<strong>Human-in-the-Loop Audit Queue:</strong> Groups are surfaced here when they contain '
         '<strong>color shade aliases</strong> (e.g., <em>Mint Green ≈ Green</em>, <em>Sky Blue ≈ Light Blue</em>), '
-        '<strong>missing/unknown attributes</strong>, <strong>borderline confidence</strong>, '
+        '<strong>missing/unknown attributes</strong>, <strong>borderline heuristic score</strong>, '
         '<strong>wide price spreads (&gt;30%)</strong>, or <strong>near-miss singletons</strong>. '
-        'Record your audit decisions below and export them as CSV.'
+        'Decisions are scoped to the active dataset &amp; thresholds and mark groups as '
+        '<strong>Approved</strong> or <strong>Marked for Split</strong> for downstream export (without mutating clusters in-place).'
         '</div>',
         unsafe_allow_html=True,
     )
+    st.markdown(
+        f'<div style="margin-bottom:0.65rem;">'
+        f'<span class="scope-chip">dataset:{_esc(dataset_fingerprint)}</span>'
+        f'<span class="scope-chip">merge≥{match_threshold:.2f}</span>'
+        f'<span class="scope-chip">review&lt;{review_threshold:.2f}</span>'
+        f'</div>',
+        unsafe_allow_html=True,
+    )
 
-    if "review_decisions" not in st.session_state:
-        st.session_state["review_decisions"] = {}
+    if "review_decisions_by_scope" not in st.session_state:
+        st.session_state["review_decisions_by_scope"] = {}
+    scoped_decisions: dict[str, dict[str, str]] = st.session_state["review_decisions_by_scope"].setdefault(
+        audit_scope_key, {}
+    )
 
     rev_df = group_sum_df[group_sum_df["needs_review"]].sort_values("min_pair_confidence")
     if rev_df.empty:
-        st.success("All product groups are above the confidence threshold with zero review triggers.")
+        st.success("All product groups are above the review threshold with zero review triggers.")
     else:
-        decided = sum(1 for g in rev_df["group_id"] if g in st.session_state["review_decisions"])
+        decided = sum(1 for g in rev_df["group_id"] if g in scoped_decisions)
         r1, r2, r3 = st.columns(3)
         r1.metric("Flagged Groups", len(rev_df))
-        r2.metric("Reviewed This Session", f"{decided} / {len(rev_df)}")
+        r2.metric("Reviewed (This Scope)", f"{decided} / {len(rev_df)}")
         r3.metric(
-            "Approved / Split",
-            f"{sum(1 for v in st.session_state['review_decisions'].values() if v['decision'] == 'Approved')} / "
-            f"{sum(1 for v in st.session_state['review_decisions'].values() if v['decision'] == 'Split')}",
+            "Approved / Marked for Split",
+            f"{sum(1 for v in scoped_decisions.values() if v['decision'] == 'Approved')} / "
+            f"{sum(1 for v in scoped_decisions.values() if v['decision'] == 'Marked for Split')}",
         )
 
         rev_table = rev_df[["group_id", "canonical_product", "listing_count", "confidence", "min_pair_confidence", "price_spread_pct", "review_reasons"]].copy()
         rev_table["status"] = rev_table["group_id"].map(
-            lambda g: st.session_state["review_decisions"].get(g, {}).get("decision", "Pending")
+            lambda g: scoped_decisions.get(g, {}).get("decision", "Pending")
         )
         st.dataframe(
             rev_table,
@@ -1246,11 +1387,11 @@ with tab_review:
                 "group_id": st.column_config.TextColumn("Group", width="small"),
                 "canonical_product": st.column_config.TextColumn("Product", width="medium"),
                 "listing_count": st.column_config.NumberColumn("Count", width="small"),
-                "confidence": st.column_config.ProgressColumn("Avg Conf", min_value=0.0, max_value=1.0, format="%.2f"),
+                "confidence": st.column_config.ProgressColumn("Avg Score", min_value=0.0, max_value=1.0, format="%.2f"),
                 "min_pair_confidence": st.column_config.NumberColumn("Min Pair", format="%.2f"),
                 "price_spread_pct": st.column_config.NumberColumn("Spread", format="%.1f%%"),
                 "review_reasons": st.column_config.TextColumn("Trigger Reason(s)", width="large"),
-                "status": st.column_config.TextColumn("Audit Status", width="small"),
+                "status": st.column_config.TextColumn("Audit Status", width="medium"),
             },
         )
 
@@ -1267,41 +1408,50 @@ with tab_review:
         )
 
         # Inline review decision strip
-        existing = st.session_state["review_decisions"].get(chosen_rev, {"decision": "Pending", "note": ""})
-        dcol1, dcol2, dcol3 = st.columns([1.8, 2.0, 0.85], gap="small")
+        existing = scoped_decisions.get(chosen_rev, {"decision": "Pending", "note": ""})
+        decision_options = ["Pending", "Approved", "Marked for Split"]
+        dec_idx = decision_options.index(existing["decision"]) if existing["decision"] in decision_options else 0
+        dcol1, dcol2, dcol3 = st.columns([1.9, 1.9, 0.85], gap="small")
         with dcol1:
             dec_choice = st.radio(
                 "Audit decision",
-                options=["Pending", "Approved", "Split"],
-                index=["Pending", "Approved", "Split"].index(existing["decision"]),
+                options=decision_options,
+                index=dec_idx,
                 horizontal=True,
-                key=f"dec_{chosen_rev}",
+                key=f"dec_{audit_scope_key}_{chosen_rev}",
             )
         with dcol2:
             dec_note = st.text_input(
                 "Reviewer note",
                 value=existing["note"],
                 placeholder="Optional note (e.g., Confirmed same SKU shade)",
-                key=f"note_{chosen_rev}",
+                key=f"note_{audit_scope_key}_{chosen_rev}",
             )
         with dcol3:
             st.markdown("<div style='height:1.72rem;'></div>", unsafe_allow_html=True)
-            if st.button("Save", key=f"save_{chosen_rev}", type="primary", width="stretch"):
+            if st.button("Save", key=f"save_{audit_scope_key}_{chosen_rev}", type="primary", width="stretch"):
                 if dec_choice == "Pending" and not dec_note.strip():
-                    st.session_state["review_decisions"].pop(chosen_rev, None)
+                    scoped_decisions.pop(chosen_rev, None)
                 else:
-                    st.session_state["review_decisions"][chosen_rev] = {
+                    scoped_decisions[chosen_rev] = {
                         "decision": dec_choice,
                         "note": dec_note.strip(),
                     }
                 st.toast(f"Saved '{dec_choice}' for {chosen_rev}")
                 st.rerun()
 
-        if st.session_state["review_decisions"]:
+        if scoped_decisions:
             dec_export = pd.DataFrame(
                 [
-                    {"group_id": gid, "decision": val["decision"], "note": val["note"]}
-                    for gid, val in st.session_state["review_decisions"].items()
+                    {
+                        "dataset_fingerprint": dataset_fingerprint,
+                        "match_threshold": match_threshold,
+                        "review_threshold": review_threshold,
+                        "group_id": gid,
+                        "decision": val["decision"],
+                        "note": val["note"],
+                    }
+                    for gid, val in scoped_decisions.items()
                 ]
             )
             st.download_button(
@@ -1359,173 +1509,992 @@ with tab_conflicts:
             st.info("No hard conflicts detected.")
 
     with ch_right:
-        top_n = st.slider("Inspect top N highest-similarity blocked pairs", 10, 120, 25, 5)
-        title_map = match_df.set_index("id")["title"].to_dict()
-        price_map = match_df.set_index("id")["price"].to_dict()
-        top_cf = conflicts_df.head(top_n).copy()
-        top_cf["pair"] = top_cf["id_a"] + " ↔ " + top_cf["id_b"]
-        top_cf["title_a"] = top_cf["id_a"].map(title_map)
-        top_cf["title_b"] = top_cf["id_b"].map(title_map)
-        top_cf["price_a"] = top_cf["id_a"].map(price_map)
-        top_cf["price_b"] = top_cf["id_b"].map(price_map)
+        if conflicts_df.empty:
+            st.info("No blocked conflict pairs to inspect for this dataset.")
+        else:
+            top_n = st.slider("Inspect top N highest-similarity blocked pairs", 10, 120, 25, 5)
+            title_map = match_df.set_index("id")["title"].to_dict() if not match_df.empty else {}
+            price_map = match_df.set_index("id")["price"].to_dict() if not match_df.empty else {}
+            top_cf = conflicts_df.head(top_n).copy()
+            top_cf["pair"] = top_cf["id_a"] + " ↔ " + top_cf["id_b"]
+            top_cf["title_a"] = top_cf["id_a"].map(title_map)
+            top_cf["title_b"] = top_cf["id_b"].map(title_map)
+            top_cf["price_a"] = top_cf["id_a"].map(price_map)
+            top_cf["price_b"] = top_cf["id_b"].map(price_map)
 
-        st.dataframe(
-            top_cf[["pair", "text_score", "conflicts", "price_a", "price_b", "title_a", "title_b"]],
-            width="stretch",
-            hide_index=True,
-            height=380,
-            column_config={
-                "pair": st.column_config.TextColumn("Pair", width=115),
-                "text_score": st.column_config.ProgressColumn("Text Sim", min_value=0.0, max_value=1.0, format="%.2f", width=95),
-                "conflicts": st.column_config.TextColumn("Blocked Reason(s)", width=210),
-                "price_a": st.column_config.NumberColumn("₹ A", format="₹%,.0f", width=72),
-                "price_b": st.column_config.NumberColumn("₹ B", format="₹%,.0f", width=72),
-                "title_a": st.column_config.TextColumn("Title A", width=260),
-                "title_b": st.column_config.TextColumn("Title B", width=260),
-            },
+            st.dataframe(
+                top_cf[["pair", "text_score", "conflicts", "price_a", "price_b", "title_a", "title_b"]],
+                width="stretch",
+                hide_index=True,
+                height=380,
+                column_config={
+                    "pair": st.column_config.TextColumn("Pair", width=115),
+                    "text_score": st.column_config.ProgressColumn("Text Sim", min_value=0.0, max_value=1.0, format="%.2f", width=95),
+                    "conflicts": st.column_config.TextColumn("Blocked Reason(s)", width=210),
+                    "price_a": st.column_config.NumberColumn("₹ A", format="₹%,.0f", width=72),
+                    "price_b": st.column_config.NumberColumn("₹ B", format="₹%,.0f", width=72),
+                    "title_a": st.column_config.TextColumn("Title A", width=260),
+                    "title_b": st.column_config.TextColumn("Title B", width=260),
+                },
+            )
+
+
+# ---- TAB 4: Why Hybrid Matching? ----
+with tab_hybrid:
+    st.markdown(
+        '<div class="callout-info">'
+        '<strong>Raw TF-IDF vs. Hybrid Entity Resolution:</strong> Pure bag-of-words TF-IDF cosine similarity fails '
+        'in two opposite ways: it over-scores near-identical titles that differ on critical specs (e.g., '
+        '<em>Certified Renewed</em> vs <em>New</em>, <em>Pack of 2</em> vs <em>Single</em>, <em>P7</em> vs <em>P7 Pro</em>), '
+        'and it under-scores true duplicates with typos, promotional noise, reordered words, or unit variants. '
+        'All numbers below are computed dynamically on the active dataset.'
+        '</div>',
+        unsafe_allow_html=True,
+    )
+
+    hc_1, hc_2 = st.columns(2, gap="medium")
+    with hc_1:
+        raw_high_cutoff = st.slider(
+            "High Raw TF-IDF Cutoff (False-Positive Trap)",
+            min_value=0.30,
+            max_value=0.90,
+            value=0.50,
+            step=0.05,
+            help="Show attribute-blocked conflict pairs whose raw unnormalized TF-IDF cosine similarity is at or above this value.",
+        )
+    with hc_2:
+        raw_low_cutoff = st.slider(
+            "Low Raw TF-IDF Cutoff (Rescued True Matches)",
+            min_value=0.20,
+            max_value=0.85,
+            value=0.55,
+            step=0.05,
+            help="Show true same-group matches with matching attributes whose raw TF-IDF cosine similarity is below this value.",
         )
 
+    hybrid_comp = compute_hybrid_comparison_cached(
+        df_json=df_json_split,
+        match_threshold=match_threshold,
+        review_threshold=review_threshold,
+        raw_high_cutoff=raw_high_cutoff,
+        raw_low_cutoff=raw_low_cutoff,
+    )
+    hsum = hybrid_comp.summary
+    hpairs = hybrid_comp.pairs_df
+    rejected_df = hybrid_comp.rejected_high_tfidf_df
+    rescued_df = hybrid_comp.rescued_low_tfidf_df
 
-# ---- TAB 4: Analytics & Diagnostics ----
-with tab_analytics:
-    a1, a2 = st.columns(2, gap="medium")
-    with a1:
-        st.markdown('<div class="sec-title">Listings vs Distinct Products by Category</div>', unsafe_allow_html=True)
-        cat_agg = (
-            group_sum_df.groupby("category", as_index=False)
-            .agg(Distinct_Products=("group_id", "count"), Total_Listings=("listing_count", "sum"))
-            .melt(id_vars="category", var_name="Metric", value_name="Count")
+    hm1, hm2, hm3, hm4 = st.columns(4)
+    hm1.metric(
+        "High-TF-IDF Conflicts Blocked",
+        f"{hsum['raw_tfidf_false_positives_blocked']:,}",
+        f"Raw TF-IDF ≥ {raw_high_cutoff:.2f}",
+    )
+    hm2.metric(
+        "Low-TF-IDF Matches Rescued",
+        f"{hsum['low_tfidf_matches_rescued']:,}",
+        f"Raw TF-IDF < {raw_low_cutoff:.2f}",
+    )
+    hm3.metric(
+        "Conflicts: Raw vs Hybrid",
+        _fmt_pct_or_na(hsum["mean_raw_tfidf_conflicts"]),
+        f"Hybrid: {_fmt_pct_or_na(hsum['mean_hybrid_score_conflicts'])}",
+    )
+    hm4.metric(
+        "Matches: Raw vs Hybrid",
+        _fmt_pct_or_na(hsum["mean_raw_tfidf_matches"]),
+        f"Hybrid: {_fmt_pct_or_na(hsum['mean_hybrid_score_matches'])}",
+    )
+
+    if hpairs.empty:
+        st.info("No candidate pairs available to compare raw TF-IDF against hybrid matching.")
+    else:
+        st.markdown('<div class="sec-title">Raw TF-IDF vs. Hybrid Score Across Candidate Pairs</div>', unsafe_allow_html=True)
+        plot_src = hpairs.copy()
+        plot_src["outcome"] = "Non-Match"
+        plot_src.loc[plot_src["is_conflict"].fillna(False).astype(bool), "outcome"] = "Blocked by Attribute Guard"
+        plot_src.loc[plot_src["same_group"].fillna(False).astype(bool), "outcome"] = "Same-Group Match"
+
+        # Sample Non-Match points if very large so chart stays responsive while keeping all conflicts & matches
+        non_match = plot_src[plot_src["outcome"] == "Non-Match"]
+        if len(non_match) > 1500:
+            non_match = non_match.sample(1500, random_state=42)
+        chart_df = pd.concat(
+            [
+                non_match,
+                plot_src[plot_src["outcome"] != "Non-Match"],
+            ],
+            ignore_index=True,
         )
-        cat_agg["Metric"] = cat_agg["Metric"].str.replace("_", " ")
-        cat_chart = (
-            alt.Chart(cat_agg)
-            .mark_bar(cornerRadiusTopLeft=5, cornerRadiusTopRight=5)
+
+        scatter = (
+            alt.Chart(chart_df)
+            .mark_circle(size=42, opacity=0.68)
             .encode(
-                x=alt.X(
-                    "category:N",
-                    sort="-y",
-                    title="",
-                    axis=alt.Axis(labelAngle=-28, labelOverlap=False, labelLimit=180),
-                ),
-                y=alt.Y("Count:Q", title="Count"),
+                x=alt.X("raw_tfidf:Q", title="Raw TF-IDF Cosine Similarity", scale=alt.Scale(domain=[0, 1])),
+                y=alt.Y("confidence:Q", title="Hybrid Pipeline Score", scale=alt.Scale(domain=[0, 1])),
                 color=alt.Color(
-                    "Metric:N",
-                    scale=alt.Scale(domain=["Total Listings", "Distinct Products"], range=["#CBD5E1", "#4F46E5"]),
+                    "outcome:N",
+                    scale=alt.Scale(
+                        domain=["Same-Group Match", "Blocked by Attribute Guard", "Non-Match"],
+                        range=["#16A34A", "#EF4444", "#94A3B8"],
+                    ),
                     legend=alt.Legend(title=""),
                 ),
-                xOffset="Metric:N",
-                tooltip=["category:N", "Metric:N", "Count:Q"],
-            )
-            .properties(height=340, padding={"right": 12, "bottom": 12})
-        )
-        st.altair_chart(cat_chart, width="stretch")
-
-    with a2:
-        st.markdown('<div class="sec-title">Deduplication Rate by Brand</div>', unsafe_allow_html=True)
-        brand_agg = (
-            group_sum_df.groupby("brand", as_index=False)
-            .agg(groups=("group_id", "count"), listings=("listing_count", "sum"))
-        )
-        brand_agg["dedup_pct"] = (1 - brand_agg["groups"] / brand_agg["listings"]) * 100.0
-        b_chart = (
-            alt.Chart(brand_agg)
-            .mark_bar(color="#0EA5E9", cornerRadiusTopRight=5, cornerRadiusBottomRight=5, size=16)
-            .encode(
-                x=alt.X("dedup_pct:Q", title="% Duplicates Collapsed", scale=alt.Scale(domain=[0, 100])),
-                y=alt.Y("brand:N", sort="-x", title="", axis=alt.Axis(labelOverlap=False, labelLimit=140)),
                 tooltip=[
-                    alt.Tooltip("brand:N", title="Brand"),
-                    alt.Tooltip("listings:Q", title="Listings"),
-                    alt.Tooltip("groups:Q", title="Distinct Groups"),
-                    alt.Tooltip("dedup_pct:Q", title="Collapsed %", format=".1f"),
+                    alt.Tooltip("pair:N", title="Pair"),
+                    alt.Tooltip("outcome:N", title="Outcome"),
+                    alt.Tooltip("raw_tfidf:Q", title="Raw TF-IDF", format=".2f"),
+                    alt.Tooltip("confidence:Q", title="Hybrid Score", format=".2f"),
+                    alt.Tooltip("attr_match_ratio:Q", title="Attr Match", format=".2f"),
+                    alt.Tooltip("conflicts:N", title="Conflicts"),
+                    alt.Tooltip("agreements:N", title="Agreements"),
                 ],
             )
-            .properties(height=max(340, 26 * len(brand_agg)), padding={"right": 16, "bottom": 8})
+            .properties(height=340)
         )
-        st.altair_chart(b_chart, width="stretch")
+        st.altair_chart(scatter, width="stretch")
 
-    a3, a4 = st.columns(2, gap="medium")
-    with a3:
-        st.markdown('<div class="sec-title">Group Size Distribution</div>', unsafe_allow_html=True)
-        size_df = group_sum_df["listing_count"].value_counts().sort_index().reset_index()
-        size_df.columns = ["size", "groups"]
-        sz_chart = (
-            alt.Chart(size_df)
-            .mark_bar(color="#6366F1", cornerRadiusTopLeft=5, cornerRadiusTopRight=5)
-            .encode(
-                x=alt.X("size:O", title="Listings per Product Group", axis=alt.Axis(labelAngle=0)),
-                y=alt.Y("groups:Q", title="Number of Groups"),
-                tooltip=[alt.Tooltip("size:O", title="Group Size"), alt.Tooltip("groups:Q", title="Groups")],
-            )
-            .properties(height=360, padding={"right": 12, "bottom": 8})
+        # Section 1: High Raw TF-IDF, Rejected by Attribute Guards
+        st.markdown(
+            '<div class="sec-title">1. High Raw TF-IDF Pairs Rejected by Attribute Guards</div>',
+            unsafe_allow_html=True,
         )
-        st.altair_chart(sz_chart, width="stretch")
-
-    with a4:
-        st.markdown('<div class="sec-title">Seller Lowest-Price Win Rate</div>', unsafe_allow_html=True)
-        st.markdown('<div class="sec-sub">Share of multi-seller groups where each seller offers the lowest price</div>', unsafe_allow_html=True)
-        multi_gids = set(group_sum_df.loc[group_sum_df["listing_count"] > 1, "group_id"])
-        multi_m = match_df[match_df["group_id"].isin(multi_gids) & match_df["price"].notna()].copy()
-        if not multi_m.empty:
-            min_by_g = multi_m.groupby("group_id")["price"].transform("min")
-            multi_m["is_lowest"] = multi_m["price"] == min_by_g
-            seller_stats = (
-                multi_m.groupby("seller", as_index=False)
-                .agg(appearances=("group_id", "nunique"), lowest_wins=("is_lowest", "sum"))
+        if rejected_df.empty:
+            st.info(f"No attribute-blocked conflict pairs found with Raw TF-IDF ≥ {raw_high_cutoff:.2f}.")
+        else:
+            st.dataframe(
+                rejected_df[
+                    [
+                        "pair",
+                        "raw_tfidf",
+                        "confidence",
+                        "attr_match_ratio",
+                        "conflicts",
+                        "title_a",
+                        "title_b",
+                        "price_a",
+                        "price_b",
+                        "explanation",
+                    ]
+                ].head(50),
+                width="stretch",
+                hide_index=True,
+                height=300,
+                column_config={
+                    "pair": st.column_config.TextColumn("Pair", width=110),
+                    "raw_tfidf": st.column_config.ProgressColumn("Raw TF-IDF", min_value=0.0, max_value=1.0, format="%.2f", width=105),
+                    "confidence": st.column_config.ProgressColumn("Hybrid Score", min_value=0.0, max_value=1.0, format="%.2f", width=105),
+                    "attr_match_ratio": st.column_config.NumberColumn("Attr Match", format="%.2f", width=85),
+                    "conflicts": st.column_config.TextColumn("Rejected Guard Reason(s)", width=210),
+                    "price_a": st.column_config.NumberColumn("₹ A", format="₹%,.0f", width=75),
+                    "price_b": st.column_config.NumberColumn("₹ B", format="₹%,.0f", width=75),
+                },
             )
-            seller_stats["win_rate"] = seller_stats["lowest_wins"] / seller_stats["appearances"] * 100.0
-            sel_chart = (
-                alt.Chart(seller_stats)
-                .mark_bar(color="#16A34A", cornerRadiusTopRight=5, cornerRadiusBottomRight=5, size=16)
-                .encode(
-                    x=alt.X("win_rate:Q", title="Lowest-Price Win Rate (%)"),
-                    y=alt.Y("seller:N", sort="-x", title="", axis=alt.Axis(labelOverlap=False, labelLimit=180)),
-                    tooltip=[
-                        alt.Tooltip("seller:N", title="Seller"),
-                        alt.Tooltip("lowest_wins:Q", title="Lowest-Price Wins"),
-                        alt.Tooltip("appearances:Q", title="Multi-Seller Groups"),
-                        alt.Tooltip("win_rate:Q", title="Win Rate %", format=".1f"),
-                    ],
+
+            rej_labels = {
+                r["pair"]: f"{r['pair']}  ·  Raw TF-IDF {r['raw_tfidf']:.2f} vs Hybrid {r['confidence']:.2f}  —  {r['conflicts']}"
+                for _, r in rejected_df.head(50).iterrows()
+            }
+            chosen_rej = st.selectbox(
+                "Inspect Rejected High-Similarity Pair",
+                options=list(rej_labels.keys()),
+                format_func=lambda p: rej_labels[p],
+                key="hybrid_rejected_picker",
+            )
+            rr = rejected_df[rejected_df["pair"] == chosen_rej].iloc[0]
+            rc1, rc2 = st.columns(2, gap="medium")
+            with rc1:
+                st.markdown(
+                    f'<div class="listing-card">'
+                    f'<div class="lc-head"><span class="lc-id">{_esc(rr["id_a"])}</span>'
+                    f'<span class="lc-price">{fmt_inr(rr["price_a"]) if pd.notna(rr["price_a"]) else "—"}</span></div>'
+                    f'<div class="lc-title">{_esc(rr["title_a"])}</div>'
+                    f'<div class="lc-raw">Details: {_esc(rr["details_a"]) or "—"}</div>'
+                    f'</div>',
+                    unsafe_allow_html=True,
                 )
-                .properties(height=max(360, 26 * len(seller_stats)), padding={"right": 16, "bottom": 8})
+            with rc2:
+                st.markdown(
+                    f'<div class="listing-card">'
+                    f'<div class="lc-head"><span class="lc-id">{_esc(rr["id_b"])}</span>'
+                    f'<span class="lc-price">{fmt_inr(rr["price_b"]) if pd.notna(rr["price_b"]) else "—"}</span></div>'
+                    f'<div class="lc-title">{_esc(rr["title_b"])}</div>'
+                    f'<div class="lc-raw">Details: {_esc(rr["details_b"]) or "—"}</div>'
+                    f'</div>',
+                    unsafe_allow_html=True,
+                )
+            st.caption(
+                f"**Raw TF-IDF:** `{rr['raw_tfidf']:.3f}` | **Hybrid Score:** `{rr['confidence']:.3f}` | "
+                f"**Conflict(s):** {rr['conflicts']} | **Explanation:** {rr['explanation']}"
             )
-            st.altair_chart(sel_chart, width="stretch")
 
-    st.markdown('<div class="sec-title">Pipeline Run Diagnostics</div>', unsafe_allow_html=True)
-    d1, d2 = st.columns([1.25, 1])
-    with d1:
-        diag_df = pd.DataFrame(
+        # Section 2: Inverse Case — Low Raw TF-IDF, Matching Attributes & Same Group
+        st.markdown(
+            '<div class="sec-title">2. Inverse Case: Low Raw TF-IDF Rescued by Hybrid &amp; Matching Attributes</div>',
+            unsafe_allow_html=True,
+        )
+        if rescued_df.empty:
+            st.info(f"No same-group matching pairs found with Raw TF-IDF < {raw_low_cutoff:.2f} and matching attributes.")
+        else:
+            st.dataframe(
+                rescued_df[
+                    [
+                        "pair",
+                        "raw_tfidf",
+                        "confidence",
+                        "attr_match_ratio",
+                        "agreements",
+                        "title_a",
+                        "title_b",
+                        "price_a",
+                        "price_b",
+                        "explanation",
+                    ]
+                ].head(50),
+                width="stretch",
+                hide_index=True,
+                height=300,
+                column_config={
+                    "pair": st.column_config.TextColumn("Pair", width=110),
+                    "raw_tfidf": st.column_config.ProgressColumn("Raw TF-IDF", min_value=0.0, max_value=1.0, format="%.2f", width=105),
+                    "confidence": st.column_config.ProgressColumn("Hybrid Score", min_value=0.0, max_value=1.0, format="%.2f", width=105),
+                    "attr_match_ratio": st.column_config.NumberColumn("Attr Match", format="%.2f", width=85),
+                    "agreements": st.column_config.TextColumn("Matched Attributes", width=210),
+                    "price_a": st.column_config.NumberColumn("₹ A", format="₹%,.0f", width=75),
+                    "price_b": st.column_config.NumberColumn("₹ B", format="₹%,.0f", width=75),
+                },
+            )
+
+            res_labels = {
+                r["pair"]: f"{r['pair']}  ·  Raw TF-IDF {r['raw_tfidf']:.2f} → Hybrid {r['confidence']:.2f}  —  {r['agreements']}"
+                for _, r in rescued_df.head(50).iterrows()
+            }
+            chosen_res = st.selectbox(
+                "Inspect Rescued Low-Similarity Match",
+                options=list(res_labels.keys()),
+                format_func=lambda p: res_labels[p],
+                key="hybrid_rescued_picker",
+            )
+            mr = rescued_df[rescued_df["pair"] == chosen_res].iloc[0]
+            mc1, mc2 = st.columns(2, gap="medium")
+            with mc1:
+                st.markdown(
+                    f'<div class="listing-card">'
+                    f'<div class="lc-head"><span class="lc-id">{_esc(mr["id_a"])}</span>'
+                    f'<span class="lc-price">{fmt_inr(mr["price_a"]) if pd.notna(mr["price_a"]) else "—"}</span></div>'
+                    f'<div class="lc-title">{_esc(mr["title_a"])}</div>'
+                    f'<div class="lc-raw">Details: {_esc(mr["details_a"]) or "—"}</div>'
+                    f'</div>',
+                    unsafe_allow_html=True,
+                )
+            with mc2:
+                st.markdown(
+                    f'<div class="listing-card">'
+                    f'<div class="lc-head"><span class="lc-id">{_esc(mr["id_b"])}</span>'
+                    f'<span class="lc-price">{fmt_inr(mr["price_b"]) if pd.notna(mr["price_b"]) else "—"}</span></div>'
+                    f'<div class="lc-title">{_esc(mr["title_b"])}</div>'
+                    f'<div class="lc-raw">Details: {_esc(mr["details_b"]) or "—"}</div>'
+                    f'</div>',
+                    unsafe_allow_html=True,
+                )
+            st.caption(
+                f"**Raw TF-IDF:** `{mr['raw_tfidf']:.3f}` | **Hybrid Score:** `{mr['confidence']:.3f}` | "
+                f"**Attr Match:** `{mr['attr_match_ratio']:.2f}` | **Agreements:** {mr['agreements']} | "
+                f"**Explanation:** {mr['explanation']}"
+            )
+
+
+# ---- TAB 5: Interactive Pair Inspector (with What-If Mode) ----
+with tab_inspector:
+    st.markdown(
+        '<div class="callout-info">'
+        '<strong>Interactive Pair Inspector:</strong> Pick any two listings by ID (or load a challenging example) '
+        'to inspect original titles, normalized text, extracted attributes, TF-IDF &amp; RapidFuzz scores, and the '
+        'merge/reject decision. Toggle <strong>What-if Mode</strong> to edit either listing dynamically without altering the dataset.'
+        '</div>',
+        unsafe_allow_html=True,
+    )
+
+    if len(raw_df) < 2:
+        st.info("Need at least 2 listings in the dataset to inspect a pair.")
+    else:
+        id_options = raw_df["id"].astype(str).tolist()
+        id_set = set(id_options)
+        raw_by_id = raw_df.assign(_id_str=raw_df["id"].astype(str)).drop_duplicates(subset=["_id_str"]).set_index("_id_str")
+
+        if "inspector_id_a" not in st.session_state or st.session_state["inspector_id_a"] not in id_set:
+            st.session_state["inspector_id_a"] = id_options[0]
+        if "inspector_id_b" not in st.session_state or st.session_state["inspector_id_b"] not in id_set:
+            st.session_state["inspector_id_b"] = id_options[1]
+
+        # Build challenging preset buttons dynamically from the active dataset
+        preset_candidates: list[tuple[str, str, str]] = [
+            ("Condition Conflict (New vs Renewed)", "L-003", "L-004"),
+            ("Model Conflict (P7 vs P7 Pro)", "L-016", "L-064"),
+            ("Pack Conflict (Single vs 2-Pack)", "L-070", "L-093"),
+            ("Color Alias Match (Rose/Pink Gold)", "L-197", "L-278"),
+            ("True Match (Renewed Nexa P8)", "L-004", "L-143"),
+        ]
+        available_presets = [
+            (lbl, a, b) for lbl, a, b in preset_candidates if a in id_set and b in id_set
+        ]
+        if not available_presets and not pair_df.empty:
+            cf_rows = pair_df[pair_df["is_conflict"].fillna(False).astype(bool)].sort_values("text_score", ascending=False)
+            if not cf_rows.empty:
+                available_presets.append(("Top Conflict Pair", str(cf_rows.iloc[0]["id_a"]), str(cf_rows.iloc[0]["id_b"])))
+            m_rows = pair_df[pair_df["same_group"].fillna(False).astype(bool)].sort_values("confidence", ascending=False)
+            if not m_rows.empty:
+                available_presets.append(("Top Matched Pair", str(m_rows.iloc[0]["id_a"]), str(m_rows.iloc[0]["id_b"])))
+
+        if available_presets:
+            st.markdown('<div class="sec-sub">Preloaded Challenging Examples</div>', unsafe_allow_html=True)
+            pcols = st.columns(len(available_presets), gap="small")
+            for idx_p, (p_label, p_a, p_b) in enumerate(available_presets):
+                with pcols[idx_p]:
+                    if st.button(p_label, key=f"insp_preset_{idx_p}", width="stretch"):
+                        st.session_state["inspector_id_a"] = p_a
+                        st.session_state["inspector_id_b"] = p_b
+                        st.rerun()
+
+        sel_c1, sel_c2, sel_c3 = st.columns([1.2, 1.2, 1.0], gap="medium")
+        with sel_c1:
+            chosen_a = st.selectbox(
+                "Listing A ID",
+                options=id_options,
+                index=id_options.index(st.session_state["inspector_id_a"]),
+                format_func=lambda lid: f"{lid} · {str(raw_by_id.loc[lid, 'title'])[:52]}",
+                key="inspector_select_a",
+            )
+            st.session_state["inspector_id_a"] = chosen_a
+        with sel_c2:
+            chosen_b = st.selectbox(
+                "Listing B ID",
+                options=id_options,
+                index=id_options.index(st.session_state["inspector_id_b"]),
+                format_func=lambda lid: f"{lid} · {str(raw_by_id.loc[lid, 'title'])[:52]}",
+                key="inspector_select_b",
+            )
+            st.session_state["inspector_id_b"] = chosen_b
+        with sel_c3:
+            st.markdown("<div style='height:1.55rem;'></div>", unsafe_allow_html=True)
+            what_if_mode = st.toggle(
+                "What-if Mode (edit details)",
+                value=False,
+                help="Modify either listing's fields and recalculate dynamically without altering the dataset.",
+            )
+
+        row_a = raw_by_id.loc[chosen_a]
+        row_b = raw_by_id.loc[chosen_b]
+
+        listing_a_data: dict[str, object] = {
+            "id": chosen_a,
+            "title": str(row_a["title"] or ""),
+            "details": "" if pd.isna(row_a["details"]) else str(row_a["details"]),
+            "brand": str(row_a["brand"] or ""),
+            "category": str(row_a["category"] or ""),
+            "price": float(row_a["price"]) if pd.notna(row_a["price"]) else 0.0,
+        }
+        listing_b_data: dict[str, object] = {
+            "id": chosen_b,
+            "title": str(row_b["title"] or ""),
+            "details": "" if pd.isna(row_b["details"]) else str(row_b["details"]),
+            "brand": str(row_b["brand"] or ""),
+            "category": str(row_b["category"] or ""),
+            "price": float(row_b["price"]) if pd.notna(row_b["price"]) else 0.0,
+        }
+
+        if what_if_mode:
+            wi_1, wi_2 = st.columns(2, gap="medium")
+            with wi_1:
+                st.markdown(f"**Edit Listing A ({chosen_a})**")
+                listing_a_data["title"] = st.text_input("Title A", value=str(listing_a_data["title"]), key=f"wi_title_a_{chosen_a}")
+                listing_a_data["details"] = st.text_input("Details A", value=str(listing_a_data["details"]), key=f"wi_det_a_{chosen_a}")
+                wa1, wa2, wa3 = st.columns(3)
+                with wa1:
+                    listing_a_data["brand"] = st.text_input("Brand A", value=str(listing_a_data["brand"]), key=f"wi_brand_a_{chosen_a}")
+                with wa2:
+                    listing_a_data["category"] = st.text_input("Category A", value=str(listing_a_data["category"]), key=f"wi_cat_a_{chosen_a}")
+                with wa3:
+                    listing_a_data["price"] = st.number_input("Price A (₹)", min_value=0.0, value=float(listing_a_data["price"]), step=50.0, key=f"wi_price_a_{chosen_a}")
+            with wi_2:
+                st.markdown(f"**Edit Listing B ({chosen_b})**")
+                listing_b_data["title"] = st.text_input("Title B", value=str(listing_b_data["title"]), key=f"wi_title_b_{chosen_b}")
+                listing_b_data["details"] = st.text_input("Details B", value=str(listing_b_data["details"]), key=f"wi_det_b_{chosen_b}")
+                wb1, wb2, wb3 = st.columns(3)
+                with wb1:
+                    listing_b_data["brand"] = st.text_input("Brand B", value=str(listing_b_data["brand"]), key=f"wi_brand_b_{chosen_b}")
+                with wb2:
+                    listing_b_data["category"] = st.text_input("Category B", value=str(listing_b_data["category"]), key=f"wi_cat_b_{chosen_b}")
+                with wb3:
+                    listing_b_data["price"] = st.number_input("Price B (₹)", min_value=0.0, value=float(listing_b_data["price"]), step=50.0, key=f"wi_price_b_{chosen_b}")
+
+        insp = inspect_pair_with_pipeline(
+            catalog_df=raw_df,
+            listing_a=listing_a_data,
+            listing_b=listing_b_data,
+            match_threshold=match_threshold,
+        )
+        ps: PairScore = insp["pair_score"]
+        passes_blocking: bool = bool(insp["passes_blocking"])
+        norm_a: dict[str, str] = insp["norm_a"]
+        norm_b: dict[str, str] = insp["norm_b"]
+        attr_a: ProductAttributes = insp["attr_a"]
+        attr_b: ProductAttributes = insp["attr_b"]
+
+        if chosen_a == chosen_b and not what_if_mode:
+            decision_label = "SAME LISTING (Self-Pair)"
+            banner_cls = "outcome-new"
+            decision_reason = "Select two different listing IDs (or enable What-if Mode) to compare distinct listings."
+        elif not passes_blocking:
+            decision_label = "REJECT — Blocked by (Category, Brand) Blocking"
+            banner_cls = "outcome-reject"
+            decision_reason = (
+                f"Incompatible brand/category blocks ({listing_a_data['category']} / {listing_a_data['brand']} vs "
+                f"{listing_b_data['category']} / {listing_b_data['brand']}); not evaluated as a candidate pair."
+            )
+        elif ps.is_conflict:
+            decision_label = "REJECT — Hard Attribute Conflict"
+            banner_cls = "outcome-reject"
+            decision_reason = ps.explanation
+        elif ps.is_match:
+            if ps.confidence < review_threshold or ps.unknown_attrs or ps.alias_notes:
+                decision_label = "MERGE (Flagged for Review)"
+                banner_cls = "outcome-review"
+            else:
+                decision_label = "MERGE — Valid Product Match"
+                banner_cls = "outcome-match"
+            decision_reason = ps.explanation
+        else:
+            decision_label = "REJECT — Below Merge Threshold"
+            banner_cls = "outcome-reject"
+            decision_reason = f"{ps.explanation} (score {ps.confidence:.2f} < merge threshold {match_threshold:.2f})"
+
+        what_if_tag = " · What-if Simulation" if what_if_mode else ""
+        st.markdown(
+            f'<div class="outcome-banner {banner_cls}">'
+            f'<div class="outcome-title">Decision: {_esc(decision_label)}{_esc(what_if_tag)}</div>'
+            f'<div class="outcome-reason">{_esc(decision_reason)}</div>'
+            f'</div>',
+            unsafe_allow_html=True,
+        )
+
+        # Side-by-side original vs normalized cards
+        sc_a, sc_b = st.columns(2, gap="medium")
+        with sc_a:
+            pa_txt = fmt_inr(insp["price_a"]) if insp["price_a"] is not None else "—"
+            st.markdown(
+                f'<div class="listing-card">'
+                f'<div class="lc-head"><span class="lc-id">Listing A · {_esc(chosen_a)}</span>'
+                f'<span class="lc-price">{pa_txt}</span></div>'
+                f'<div class="lc-title">{_esc(listing_a_data["title"])}</div>'
+                f'<div class="lc-raw"><strong>Details:</strong> {_esc(listing_a_data["details"]) or "—"}<br>'
+                f'<strong>Brand / Category:</strong> {_esc(listing_a_data["brand"])} · {_esc(listing_a_data["category"])}<br>'
+                f'<strong>Normalized Text:</strong> <code>{_esc(norm_a["norm_combined"])}</code></div>'
+                f'</div>',
+                unsafe_allow_html=True,
+            )
+        with sc_b:
+            pb_txt = fmt_inr(insp["price_b"]) if insp["price_b"] is not None else "—"
+            st.markdown(
+                f'<div class="listing-card">'
+                f'<div class="lc-head"><span class="lc-id">Listing B · {_esc(chosen_b)}</span>'
+                f'<span class="lc-price">{pb_txt}</span></div>'
+                f'<div class="lc-title">{_esc(listing_b_data["title"])}</div>'
+                f'<div class="lc-raw"><strong>Details:</strong> {_esc(listing_b_data["details"]) or "—"}<br>'
+                f'<strong>Brand / Category:</strong> {_esc(listing_b_data["brand"])} · {_esc(listing_b_data["category"])}<br>'
+                f'<strong>Normalized Text:</strong> <code>{_esc(norm_b["norm_combined"])}</code></div>'
+                f'</div>',
+                unsafe_allow_html=True,
+            )
+
+        # Similarity & Confidence Breakdown
+        st.markdown('<div class="sec-title">Similarity &amp; Confidence Breakdown</div>', unsafe_allow_html=True)
+        sm1, sm2, sm3, sm4, sm5, sm6 = st.columns(6)
+        sm1.metric("Word TF-IDF", f"{ps.word_tfidf:.1%}")
+        sm2.metric("Char TF-IDF", f"{ps.char_tfidf:.1%}")
+        sm3.metric("RapidFuzz Sort", f"{ps.fuzz_sort:.1%}")
+        sm4.metric("RapidFuzz Set", f"{ps.fuzz_set:.1%}")
+        sm5.metric("Attr Agreement", f"{ps.attr_match_ratio:.1%}")
+        sm6.metric("Final Confidence", f"{ps.confidence:.1%}")
+
+        score_chart_df = pd.DataFrame(
             [
-                {"Metric": "Total Possible Pairs N(N-1)/2", "Value": f"{summary['total_possible_pairs']:,}"},
-                {"Metric": "Candidate Pairs After Blocking", "Value": f"{summary['candidate_pairs_evaluated']:,}"},
-                {"Metric": "Blocking Pair Reduction", "Value": f"{summary['blocking_reduction_pct']:.2f}%"},
-                {"Metric": "Compatible Blocks (Cat, Brand)", "Value": f"{summary['num_blocks']}"},
-                {"Metric": "Transitive Merges Blocked", "Value": f"{summary['blocked_transitive_merges']}"},
-                {"Metric": "Merge / Review Thresholds", "Value": f"{summary['match_threshold']:.2f} / {summary['review_threshold']:.2f}"},
-                {"Metric": "Ground-Truth Labels", "Value": "No labels (not fabricated)"},
+                {"Signal": "Word TF-IDF (25%)", "Score": ps.word_tfidf},
+                {"Signal": "Char TF-IDF (25%)", "Score": ps.char_tfidf},
+                {"Signal": "RapidFuzz Sort (25%)", "Score": ps.fuzz_sort},
+                {"Signal": "RapidFuzz Set (15%)", "Score": ps.fuzz_set},
+                {"Signal": "Attr Agreement (10%)", "Score": ps.attr_match_ratio},
+                {"Signal": "Final Confidence", "Score": ps.confidence},
             ]
         )
-        st.dataframe(
-            diag_df,
-            width="stretch",
-            hide_index=True,
-            height=284,
-            column_config={
-                "Metric": st.column_config.TextColumn("Metric", width=215),
-                "Value": st.column_config.TextColumn("Value", width=205),
-            },
-        )
-    with d2:
-        multi_conf = group_sum_df[group_sum_df["listing_count"] > 1][["confidence"]]
-        if not multi_conf.empty:
-            c_hist = (
-                alt.Chart(multi_conf)
-                .mark_bar(color="#4F46E5", cornerRadiusTopLeft=4, cornerRadiusTopRight=4)
-                .encode(
-                    x=alt.X("confidence:Q", bin=alt.Bin(maxbins=10), title="Multi-Listing Group Confidence"),
-                    y=alt.Y("count()", title="Groups"),
-                    tooltip=[alt.Tooltip("count()", title="Groups")],
-                )
-                .properties(height=282)
+        sig_chart = (
+            alt.Chart(score_chart_df)
+            .mark_bar(cornerRadiusTopRight=5, cornerRadiusBottomRight=5, size=18)
+            .encode(
+                x=alt.X("Score:Q", scale=alt.Scale(domain=[0, 1]), title="Score (0.0 – 1.0)"),
+                y=alt.Y("Signal:N", sort=None, title=""),
+                color=alt.condition(
+                    alt.datum.Signal == "Final Confidence",
+                    alt.value("#16A34A" if ps.is_match and passes_blocking else "#DC2626"),
+                    alt.value("#4F46E5"),
+                ),
+                tooltip=[alt.Tooltip("Signal:N"), alt.Tooltip("Score:Q", format=".3f")],
             )
-            st.altair_chart(c_hist, width="stretch")
+            .properties(height=210)
+        )
+        st.altair_chart(sig_chart, width="stretch")
+
+        # Color-coded Attribute Comparison (Green = Match, Red = Conflict, Amber = Missing)
+        st.markdown('<div class="sec-title">Extracted Attribute Comparison</div>', unsafe_allow_html=True)
+        conflict_text = " | ".join(ps.conflicts).lower()
+        agreement_set = {a.lower() for a in ps.agreements}
+        unknown_set = {u.lower() for u in ps.unknown_attrs}
+
+        attr_specs: list[tuple[str, object, object]] = [
+            ("condition", attr_a.condition or "standard", attr_b.condition or "standard"),
+            ("pack_qty", attr_a.pack_qty or 1, attr_b.pack_qty or 1),
+            ("product_type", attr_a.product_type, attr_b.product_type),
+            ("model", attr_a.model, attr_b.model),
+            ("compatible_with", attr_a.compatible_with, attr_b.compatible_with),
+            ("ram", attr_a.ram, attr_b.ram),
+            ("storage", attr_a.storage, attr_b.storage),
+            ("color", attr_a.color, attr_b.color),
+            ("size", attr_a.size, attr_b.size),
+            ("capacity", attr_a.capacity, attr_b.capacity),
+            ("wattage", attr_a.wattage, attr_b.wattage),
+        ]
+
+        for attr_name, val_a, val_b in attr_specs:
+            disp_a = "—" if val_a is None else str(val_a)
+            disp_b = "—" if val_b is None else str(val_b)
+            if attr_name in ("condition", "pack_qty"):
+                if f"{attr_name} (" in conflict_text:
+                    row_cls, badge_cls, status_lbl = "attr-cmp-conflict", "badge-conflict", "CONFLICT"
+                elif val_a == val_b:
+                    row_cls, badge_cls, status_lbl = "attr-cmp-match", "badge-match", "MATCH"
+                else:
+                    row_cls, badge_cls, status_lbl = "attr-cmp-conflict", "badge-conflict", "CONFLICT"
+            elif val_a is None and val_b is None:
+                row_cls, badge_cls, status_lbl = "attr-cmp-none", "badge-none", "NOT SET"
+            elif f"{attr_name} (" in conflict_text:
+                row_cls, badge_cls, status_lbl = "attr-cmp-conflict", "badge-conflict", "CONFLICT"
+            elif attr_name in unknown_set or (val_a is None) != (val_b is None):
+                row_cls, badge_cls, status_lbl = "attr-cmp-missing", "badge-missing", "MISSING"
+            elif attr_name in agreement_set or str(val_a).lower() == str(val_b).lower():
+                row_cls, badge_cls, status_lbl = "attr-cmp-match", "badge-match", "MATCH"
+            else:
+                row_cls, badge_cls, status_lbl = "attr-cmp-match", "badge-match", "MATCH"
+
+            st.markdown(
+                f'<div class="attr-cmp-grid {row_cls}">'
+                f'<span class="attr-cmp-name">{_esc(attr_name)}</span>'
+                f'<span><strong>A:</strong> {_esc(disp_a)}</span>'
+                f'<span><strong>B:</strong> {_esc(disp_b)}</span>'
+                f'<span class="attr-cmp-badge {badge_cls}">{status_lbl}</span>'
+                f'</div>',
+                unsafe_allow_html=True,
+            )
+
+
+# ---- TAB 6: Test New Listing (Non-Mutating Sandbox) ----
+with tab_test:
+    st.markdown(
+        '<div class="callout-info">'
+        '<strong>Live Single-Listing Evaluation:</strong> Test how a hypothetical incoming listing would be scored '
+        'against the resolved catalog using the exact same normalization, attribute extraction, compatible '
+        '<code>(category, brand)</code> blocking, hybrid TF-IDF + RapidFuzz scoring, and complete-linkage conflict '
+        'guards—<strong>without modifying existing groups</strong>.'
+        '</div>',
+        unsafe_allow_html=True,
+    )
+
+    if "test_listing_inputs" not in st.session_state:
+        st.session_state["test_listing_inputs"] = {
+            "title": "Auralis Buds 4 Wireless Earbuds (Lavender)",
+            "brand": "Auralis",
+            "category": "Audio",
+            "specifications": "Bluetooth 5.3, Lavender, Sealed Pack",
+            "price": 1799.0,
+        }
+
+    ex_c1, ex_c2, ex_c3, ex_c4 = st.columns([1, 1, 1, 1], gap="small")
+    with ex_c1:
+        if st.button("Example: Likely Match", width="stretch"):
+            st.session_state["test_listing_inputs"] = {
+                "title": "Auralis Buds 4 Wireless Earbuds (Lavender)",
+                "brand": "Auralis",
+                "category": "Audio",
+                "specifications": "Lavender, Sealed Pack",
+                "price": 1799.0,
+            }
+            st.rerun()
+    with ex_c2:
+        if st.button("Example: Conflict / New Variant", width="stretch"):
+            st.session_state["test_listing_inputs"] = {
+                "title": "Nexa P8 5G Smartphone 8GB 256GB Midnight Black",
+                "brand": "Nexa",
+                "category": "Mobiles",
+                "specifications": "8GB RAM, 256GB Storage, Certified Renewed",
+                "price": 12999.0,
+            }
+            st.rerun()
+    with ex_c3:
+        if st.button("Example: Brand New SKU", width="stretch"):
+            st.session_state["test_listing_inputs"] = {
+                "title": "OrbitX Pro Mechanical Keyboard 75% Hot-Swap RGB",
+                "brand": "OrbitX",
+                "category": "Electronics",
+                "specifications": "Linear Switches, USB-C, Matte Black",
+                "price": 4499.0,
+            }
+            st.rerun()
+    with ex_c4:
+        if st.button("Clear Fields", width="stretch"):
+            st.session_state["test_listing_inputs"] = {
+                "title": "",
+                "brand": "",
+                "category": "",
+                "specifications": "",
+                "price": 0.0,
+            }
+            st.rerun()
+
+    defaults = st.session_state["test_listing_inputs"]
+    with st.form("test_new_listing_form"):
+        t_col1, t_col2 = st.columns([2.2, 1.0], gap="medium")
+        with t_col1:
+            new_title = st.text_input("Listing Title *", value=defaults["title"], placeholder="e.g., Nexa P8 5G Smartphone 8GB 256GB Midnight Black")
+            new_specs = st.text_input("Specifications / Details", value=defaults["specifications"], placeholder="e.g., Lavender, Pack of 1, 65W, Certified Renewed")
+        with t_col2:
+            new_brand = st.text_input("Brand", value=defaults["brand"], placeholder="e.g., Nexa")
+            new_cat = st.text_input("Category", value=defaults["category"], placeholder="e.g., Mobiles")
+            new_price = st.number_input("Price (₹, optional — 0 to omit)", min_value=0.0, value=float(defaults["price"]), step=50.0)
+
+        submitted_test = st.form_submit_button("Evaluate Incoming Listing", type="primary")
+
+    if submitted_test:
+        st.session_state["test_listing_inputs"] = {
+            "title": new_title,
+            "brand": new_brand,
+            "category": new_cat,
+            "specifications": new_specs,
+            "price": float(new_price),
+        }
+        if not new_title.strip():
+            st.warning("Please enter a listing title to evaluate.")
+        else:
+            eval_res = evaluate_new_listing(
+                catalog_df=raw_df,
+                title=new_title,
+                brand=new_brand,
+                category=new_cat,
+                specifications=new_specs,
+                price=float(new_price) if new_price > 0 else None,
+                catalog_result=result,
+                match_threshold=match_threshold,
+                review_threshold=review_threshold,
+            )
+
+            banner_cls = {
+                "Match": "outcome-match",
+                "Review": "outcome-review",
+                "New Product": "outcome-new",
+            }.get(eval_res.outcome, "outcome-new")
+            group_tag = f" → {eval_res.suggested_group_id}" if eval_res.suggested_group_id else ""
+            st.markdown(
+                f'<div class="outcome-banner {banner_cls}">'
+                f'<div class="outcome-title">Outcome: {_esc(eval_res.outcome)}{_esc(group_tag)}</div>'
+                f'<div class="outcome-reason">{_esc(eval_res.outcome_reason)}</div>'
+                f'</div>',
+                unsafe_allow_html=True,
+            )
+
+            m1, m2, m3 = st.columns(3)
+            m1.metric("Catalog Listings", f"{eval_res.total_catalog_listings:,}")
+            m2.metric("Compatible Candidates Checked", f"{eval_res.candidates_checked:,}")
+            m3.metric("Candidate Groups", f"{len(eval_res.candidate_groups_df):,}")
+
+            with st.expander("Normalized Text & Extracted Attributes", expanded=True):
+                st.code(eval_res.normalized_text or "(empty)", language="text")
+                st.caption(f"**Extracted attributes:** {eval_res.extracted_attributes.summary()}")
+
+            st.markdown('<div class="sec-title">Top Candidate Groups</div>', unsafe_allow_html=True)
+            if eval_res.candidate_groups_df.empty:
+                st.info("No compatible candidate groups met the near-miss or conflict inspection criteria.")
+            else:
+                st.dataframe(
+                    eval_res.candidate_groups_df,
+                    width="stretch",
+                    hide_index=True,
+                    column_config={
+                        "group_id": st.column_config.TextColumn("Group", width="small"),
+                        "canonical_product": st.column_config.TextColumn("Canonical Product", width="medium"),
+                        "group_size": st.column_config.NumberColumn("Size", width="small"),
+                        "best_heuristic_score": st.column_config.ProgressColumn("Best Score", min_value=0.0, max_value=1.0, format="%.2f"),
+                        "min_member_score": st.column_config.NumberColumn("Min Score", format="%.2f"),
+                        "avg_member_score": st.column_config.NumberColumn("Avg Score", format="%.2f"),
+                        "has_conflict": st.column_config.CheckboxColumn("Conflict"),
+                        "price_spread_pct": st.column_config.NumberColumn("Price Spread", format="%.1f%%"),
+                        "group_outcome": st.column_config.TextColumn("Group Outcome", width="medium"),
+                    },
+                )
+
+            st.markdown('<div class="sec-title">Top Candidate Listing Pairs</div>', unsafe_allow_html=True)
+            if eval_res.candidate_matches_df.empty:
+                st.info("No compatible candidate listings found in the same (category, brand) block.")
+            else:
+                st.dataframe(
+                    eval_res.candidate_matches_df[
+                        [
+                            "id",
+                            "group_id",
+                            "seller",
+                            "title",
+                            "price",
+                            "heuristic_score",
+                            "text_score",
+                            "attr_match_ratio",
+                            "is_conflict",
+                            "conflicts",
+                            "agreements",
+                        ]
+                    ],
+                    width="stretch",
+                    hide_index=True,
+                    column_config={
+                        "id": st.column_config.TextColumn("ID", width="small"),
+                        "group_id": st.column_config.TextColumn("Group", width="small"),
+                        "price": st.column_config.NumberColumn("Price", format="₹%,.0f"),
+                        "heuristic_score": st.column_config.ProgressColumn("Heuristic Score", min_value=0.0, max_value=1.0, format="%.2f"),
+                        "text_score": st.column_config.NumberColumn("Text Sim", format="%.2f"),
+                        "attr_match_ratio": st.column_config.NumberColumn("Attr Match", format="%.2f"),
+                        "is_conflict": st.column_config.CheckboxColumn("Conflict"),
+                    },
+                )
+
+
+# ---- TAB 5: Analytics & Diagnostics ----
+with tab_analytics:
+    if group_sum_df.empty:
+        st.info("No listings in the current dataset to display analytics.")
+    if not group_sum_df.empty:
+        a1, a2 = st.columns(2, gap="medium")
+        with a1:
+            st.markdown('<div class="sec-title">Listings vs Distinct Products by Category</div>', unsafe_allow_html=True)
+            cat_agg = (
+                group_sum_df.groupby("category", as_index=False)
+                .agg(Distinct_Products=("group_id", "count"), Total_Listings=("listing_count", "sum"))
+                .melt(id_vars="category", var_name="Metric", value_name="Count")
+            )
+            cat_agg["Metric"] = cat_agg["Metric"].str.replace("_", " ")
+            cat_chart = (
+                alt.Chart(cat_agg)
+                .mark_bar(cornerRadiusTopLeft=5, cornerRadiusTopRight=5)
+                .encode(
+                    x=alt.X(
+                        "category:N",
+                        sort="-y",
+                        title="",
+                        axis=alt.Axis(labelAngle=-28, labelOverlap=False, labelLimit=180),
+                    ),
+                    y=alt.Y("Count:Q", title="Count"),
+                    color=alt.Color(
+                        "Metric:N",
+                        scale=alt.Scale(domain=["Total Listings", "Distinct Products"], range=["#CBD5E1", "#4F46E5"]),
+                        legend=alt.Legend(title=""),
+                    ),
+                    xOffset="Metric:N",
+                    tooltip=["category:N", "Metric:N", "Count:Q"],
+                )
+                .properties(height=340, padding={"right": 12, "bottom": 12})
+            )
+            st.altair_chart(cat_chart, width="stretch")
+
+        with a2:
+            st.markdown('<div class="sec-title">Deduplication Rate by Brand</div>', unsafe_allow_html=True)
+            brand_agg = (
+                group_sum_df.groupby("brand", as_index=False)
+                .agg(groups=("group_id", "count"), listings=("listing_count", "sum"))
+            )
+            brand_agg["dedup_pct"] = (1 - brand_agg["groups"] / brand_agg["listings"]) * 100.0
+            b_chart = (
+                alt.Chart(brand_agg)
+                .mark_bar(color="#0EA5E9", cornerRadiusTopRight=5, cornerRadiusBottomRight=5, size=16)
+                .encode(
+                    x=alt.X("dedup_pct:Q", title="% Duplicates Collapsed", scale=alt.Scale(domain=[0, 100])),
+                    y=alt.Y("brand:N", sort="-x", title="", axis=alt.Axis(labelOverlap=False, labelLimit=140)),
+                    tooltip=[
+                        alt.Tooltip("brand:N", title="Brand"),
+                        alt.Tooltip("listings:Q", title="Listings"),
+                        alt.Tooltip("groups:Q", title="Distinct Groups"),
+                        alt.Tooltip("dedup_pct:Q", title="Collapsed %", format=".1f"),
+                    ],
+                )
+                .properties(height=max(340, 26 * len(brand_agg)), padding={"right": 16, "bottom": 8})
+            )
+            st.altair_chart(b_chart, width="stretch")
+
+        a3, a4 = st.columns(2, gap="medium")
+        with a3:
+            st.markdown('<div class="sec-title">Group Size Distribution</div>', unsafe_allow_html=True)
+            size_df = group_sum_df["listing_count"].value_counts().sort_index().reset_index()
+            size_df.columns = ["size", "groups"]
+            sz_chart = (
+                alt.Chart(size_df)
+                .mark_bar(color="#6366F1", cornerRadiusTopLeft=5, cornerRadiusTopRight=5)
+                .encode(
+                    x=alt.X("size:O", title="Listings per Product Group", axis=alt.Axis(labelAngle=0)),
+                    y=alt.Y("groups:Q", title="Number of Groups"),
+                    tooltip=[alt.Tooltip("size:O", title="Group Size"), alt.Tooltip("groups:Q", title="Groups")],
+                )
+                .properties(height=360, padding={"right": 12, "bottom": 8})
+            )
+            st.altair_chart(sz_chart, width="stretch")
+
+        with a4:
+            st.markdown('<div class="sec-title">Seller Lowest-Price Win Rate</div>', unsafe_allow_html=True)
+            st.markdown('<div class="sec-sub">Share of multi-seller groups where each seller offers the lowest price</div>', unsafe_allow_html=True)
+            multi_gids = set(group_sum_df.loc[group_sum_df["listing_count"] > 1, "group_id"])
+            multi_m = match_df[match_df["group_id"].isin(multi_gids) & match_df["price"].notna()].copy()
+            if not multi_m.empty:
+                min_by_g = multi_m.groupby("group_id")["price"].transform("min")
+                multi_m["is_lowest"] = multi_m["price"] == min_by_g
+                seller_stats = (
+                    multi_m.groupby("seller", as_index=False)
+                    .agg(appearances=("group_id", "nunique"), lowest_wins=("is_lowest", "sum"))
+                )
+                seller_stats["win_rate"] = seller_stats["lowest_wins"] / seller_stats["appearances"] * 100.0
+                sel_chart = (
+                    alt.Chart(seller_stats)
+                    .mark_bar(color="#16A34A", cornerRadiusTopRight=5, cornerRadiusBottomRight=5, size=16)
+                    .encode(
+                        x=alt.X("win_rate:Q", title="Lowest-Price Win Rate (%)"),
+                        y=alt.Y("seller:N", sort="-x", title="", axis=alt.Axis(labelOverlap=False, labelLimit=180)),
+                        tooltip=[
+                            alt.Tooltip("seller:N", title="Seller"),
+                            alt.Tooltip("lowest_wins:Q", title="Lowest-Price Wins"),
+                            alt.Tooltip("appearances:Q", title="Multi-Seller Groups"),
+                            alt.Tooltip("win_rate:Q", title="Win Rate %", format=".1f"),
+                        ],
+                    )
+                    .properties(height=max(360, 26 * len(seller_stats)), padding={"right": 16, "bottom": 8})
+                )
+                st.altair_chart(sel_chart, width="stretch")
+            else:
+                st.info("No multi-listing groups with prices to compute seller win rates.")
+
+        st.markdown('<div class="sec-title">Pipeline Run Diagnostics</div>', unsafe_allow_html=True)
+        d1, d2 = st.columns([1.25, 1])
+        with d1:
+            diag_df = pd.DataFrame(
+                [
+                    {"Metric": "Total Possible Pairs N(N-1)/2", "Value": f"{summary['total_possible_pairs']:,}"},
+                    {"Metric": "Candidate Pairs After Blocking", "Value": f"{summary['candidate_pairs_evaluated']:,}"},
+                    {"Metric": "Blocking Pair Reduction", "Value": f"{summary['blocking_reduction_pct']:.2f}%"},
+                    {"Metric": "Compatible Blocks (Cat, Brand)", "Value": f"{summary['num_blocks']}"},
+                    {"Metric": "Transitive Merges Blocked", "Value": f"{summary['blocked_transitive_merges']}"},
+                    {"Metric": "Merge / Review Thresholds", "Value": f"{summary['match_threshold']:.2f} / {summary['review_threshold']:.2f}"},
+                    {"Metric": "Ground-Truth Labels", "Value": "No labels (not fabricated)"},
+                ]
+            )
+            st.dataframe(
+                diag_df,
+                width="stretch",
+                hide_index=True,
+                height=284,
+                column_config={
+                    "Metric": st.column_config.TextColumn("Metric", width=215),
+                    "Value": st.column_config.TextColumn("Value", width=205),
+                },
+            )
+        with d2:
+            multi_conf = group_sum_df[group_sum_df["listing_count"] > 1][["confidence"]]
+            if not multi_conf.empty:
+                c_hist = (
+                    alt.Chart(multi_conf)
+                    .mark_bar(color="#4F46E5", cornerRadiusTopLeft=4, cornerRadiusTopRight=4)
+                    .encode(
+                        x=alt.X("confidence:Q", bin=alt.Bin(maxbins=10), title="Multi-Listing Group Heuristic Score"),
+                        y=alt.Y("count()", title="Groups"),
+                        tooltip=[alt.Tooltip("count()", title="Groups")],
+                    )
+                    .properties(height=282)
+                )
+                st.altair_chart(c_hist, width="stretch")
+            else:
+                st.info("No multi-listing groups to plot score distribution.")
+
+
+# ---- TAB 6: System Design (20M Scale Architecture) ----
+with tab_design:
+    st.markdown(
+        '<div class="callout-warn">'
+        '<strong>Note on Estimates:</strong> All latency, throughput, and stage-routing percentages below are '
+        '<strong>proposed engineering targets</strong>, <em>not</em> benchmarked production measurements. '
+        'Only the local Python pipeline results on the active dataset were directly executed in this repository.'
+        '</div>',
+        unsafe_allow_html=True,
+    )
+
+    st.markdown('<div class="sec-title">Interactive Scale Comparison Calculator</div>', unsafe_allow_html=True)
+    sc1, sc2, sc3 = st.columns(3, gap="medium")
+    with sc1:
+        calc_catalog_m = st.number_input("Catalog Size (Millions)", min_value=1.0, max_value=200.0, value=20.0, step=1.0)
+    with sc2:
+        calc_daily_k = st.number_input("Daily New/Updated Listings (Thousands)", min_value=1.0, max_value=2000.0, value=100.0, step=10.0)
+    with sc3:
+        calc_top_k = st.slider("Top-K ANN Candidates per Listing", min_value=10, max_value=200, value=50, step=10)
+
+    catalog_n = calc_catalog_m * 1_000_000
+    daily_n = calc_daily_k * 1_000
+    naive_daily = daily_n * catalog_n
+    ann_daily = daily_n * calc_top_k
+    reduction_x = naive_daily / max(ann_daily, 1.0)
+    pruned_pct = (1.0 - (ann_daily / max(naive_daily, 1.0))) * 100.0
+
+    def _fmt_big(val: float) -> str:
+        if val >= 1e12:
+            return f"{val / 1e12:.2f}T"
+        if val >= 1e9:
+            return f"{val / 1e9:.2f}B"
+        if val >= 1e6:
+            return f"{val / 1e6:.2f}M"
+        return f"{val:,.0f}"
+
+    km1, km2, km3, km4 = st.columns(4)
+    km1.metric("Naive Daily Comparisons", _fmt_big(naive_daily), f"{int(daily_n):,} × {int(catalog_n):,}")
+    km2.metric("ANN Top-K Checks / Day", _fmt_big(ann_daily), f"{int(daily_n):,} × {calc_top_k}")
+    km3.metric("Speedup Factor", f"{reduction_x:,.0f}×")
+    km4.metric("Comparisons Pruned", f"{pruned_pct:.5f}%")
+
+    st.markdown('<div class="sec-title">Six-Point Production Architecture</div>', unsafe_allow_html=True)
+    st.markdown(
+        '<div class="sys-flow-grid">'
+        '<div class="sys-flow-step"><div class="sys-flow-num">01 · Retrieval</div><div class="sys-flow-name">Blocking + ANN</div>'
+        '<div class="sys-flow-desc">Partition by normalized <code>(category, brand)</code> + MinHash/LSH &amp; model token index; retrieve top-K via hybrid BM25 + dense ANN (FAISS/Qdrant).</div></div>'
+        '<div class="sys-flow-step"><div class="sys-flow-num">02 · Streaming</div><div class="sys-flow-name">Kafka Workers</div>'
+        '<div class="sys-flow-desc">Process 100K daily updates incrementally (~1.2/sec avg, ~10–25/sec burst) via stateless workers instead of full-catalog daily re-clustering.</div></div>'
+        '<div class="sys-flow-step"><div class="sys-flow-num">03 · Clustering</div><div class="sys-flow-name">Canonical Graph</div>'
+        '<div class="sys-flow-desc">Store group centroids &amp; attribute profiles in Postgres/CockroachDB + Redis; enforce must-not-link complete-linkage guards incrementally.</div></div>'
+        '<div class="sys-flow-step"><div class="sys-flow-num">04 · Scoring</div><div class="sys-flow-name">Two-Stage Tiering</div>'
+        '<div class="sys-flow-desc">Deterministic rules + TF-IDF resolve clear matches/conflicts; escalate borderline pairs to LightGBM/XGBoost and &lt;1–2% to human review.</div></div>'
+        '<div class="sys-flow-step"><div class="sys-flow-num">05 · Storage</div><div class="sys-flow-name">Sharded Lakehouse</div>'
+        '<div class="sys-flow-desc">Persist raw listings &amp; pair decisions in Parquet/Iceberg for Spark/Ray backfills; shard serving ANN indices by category &amp; hot brand.</div></div>'
+        '<div class="sys-flow-step"><div class="sys-flow-num">06 · Governance</div><div class="sys-flow-name">Feedback &amp; Drift</div>'
+        '<div class="sys-flow-desc">Feed human review &amp; split-audit outcomes back into synonym tables and training sets; track split/merge rates &amp; p95 latency SLAs.</div></div>'
+        '</div>',
+        unsafe_allow_html=True,
+    )
+
+    st.markdown('<div class="sec-title">Proposed Engineering Targets (Unbenchmarked)</div>', unsafe_allow_html=True)
+    sla_df = pd.DataFrame(
+        [
+            {"Component / Metric": "Daily Ingestion Volume", "Proposed Target": "100,000 listings/day (~1.2/sec avg, 10–25/sec peak burst)", "Status": "Target (unbenchmarked)"},
+            {"Component / Metric": "Median Match Latency", "Proposed Target": "< 100–300 ms per incoming listing", "Status": "Target (unbenchmarked)"},
+            {"Component / Metric": "Stage 1 Deterministic Resolution", "Proposed Target": "~85–90% obvious matches & hard conflicts", "Status": "Target (unbenchmarked)"},
+            {"Component / Metric": "Stage 2 ML Classifier Escalation", "Proposed Target": "~10–15% borderline candidates (LightGBM/XGBoost)", "Status": "Target (unbenchmarked)"},
+            {"Component / Metric": "Human-in-the-Loop Review", "Proposed Target": "< 1–2% lowest-score / shade-alias / wide-spread groups", "Status": "Target (unbenchmarked)"},
+        ]
+    )
+    st.dataframe(sla_df, width="stretch", hide_index=True)

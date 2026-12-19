@@ -1,5 +1,7 @@
 # Duplicate Listing Finder
 
+**Live Demo:** [https://duplicatefind.streamlit.app/](https://duplicatefind.streamlit.app/)
+
 A production-oriented, interpretable **hybrid entity resolution** pipeline and interactive **Streamlit dashboard** that groups duplicate marketplace listings of the exact same product—despite typos, reordered words, inconsistent formatting, promotional noise, and missing descriptions—while strictly guarding against false merges.
 
 > **No paid APIs or external LLM dependencies.** Runs entirely locally with Python, Pandas, NumPy, Scikit-learn, RapidFuzz, and Streamlit—lightweight enough for Streamlit Community Cloud.
@@ -15,8 +17,8 @@ A production-oriented, interpretable **hybrid entity resolution** pipeline and i
 | Multi-listing duplicate groups | **129** (covering 461 listings) |
 | Singleton groups | **39** |
 | Duplicate listings collapsed | **332** |
-| Average confidence (multi-listing groups) | **97.48%** |
-| Average confidence (all groups) | **98.07%** |
+| Average heuristic score (multi-listing groups) | **97.48%** *(not accuracy)* |
+| Average heuristic score (all groups) | **98.07%** *(not accuracy)* |
 | Groups flagged for human review | **6** (color shade aliases: *Mint Green ≈ Green*, *Sky Blue ≈ Light Blue*) |
 | Total possible pairs *N(N−1)/2* | 124,750 |
 | Candidate pairs evaluated after blocking | **13,801** (**88.94%** reduction) |
@@ -76,16 +78,23 @@ python3 run.py --input data/listings.csv --groups-output groups.csv --match-thre
 ```
 
 ### 3. Launch the Streamlit dashboard
+Live deployment: [https://duplicatefind.streamlit.app/](https://duplicatefind.streamlit.app/)
+
+Or run locally:
 ```bash
 streamlit run app.py
 ```
 
 Features included in the dashboard:
-- Executive KPI summary cards (total listings, distinct groups, multi-listing groups, singletons, confidence, review queue, blocking reduction).
-- Searchable and filterable product groups table (by text/ID/seller, category, brand, group type, confidence).
+- Executive KPI summary cards (total listings, distinct groups, multi-listing groups, singletons, average heuristic score—showing `N/A` if no duplicate groups exist—review queue, blocking reduction).
+- Searchable and filterable product groups table (by text/ID/seller, category, brand, group type, heuristic score).
 - Side-by-side listing cards with best-price highlighting, normalized text, extracted attributes, seller price comparison chart, and pairwise score breakdown.
-- Dedicated **Review Queue** tab surfacing shade-alias merges, wide price spreads, missing attributes, or near-miss singletons.
-- Dedicated **Conflict & Guard Audit** tab listing the highest-text-similarity pairs explicitly blocked by attribute guards.
+- Dedicated **Review Queue** tab surfacing shade-alias merges, wide price spreads, missing attributes, or near-miss singletons. Audit decisions are scoped to `(dataset fingerprint, merge threshold, review threshold)` and clearly distinguish **Marked for Split** from actually splitting a group.
+- Dedicated **Conflict & Guard Audit** tab listing the highest-text-similarity pairs explicitly blocked by attribute guards (handles empty and zero-candidate datasets cleanly).
+- Dedicated **Why Hybrid Matching?** tab dynamically comparing raw unnormalized TF-IDF cosine similarity against the hybrid pipeline, showing high-TF-IDF conflicts rejected by attribute guards and low-TF-IDF true matches rescued by hybrid + attribute signals.
+- Dedicated **Pair Inspector** tab allowing side-by-side inspection of any two listings by ID (with preloaded challenging examples), color-coded attribute comparison (matching/green, conflict/red, missing/amber), TF-IDF & RapidFuzz breakdown, merge/reject decision, and an optional **What-if Mode** to edit either listing dynamically.
+- Dedicated **Test New Listing** tab allowing you to enter title, brand, category, specifications, and price to inspect candidate matches, heuristic scores, conflicting attributes, and a Match / Review / New Product outcome without modifying existing groups.
+- Dedicated **System Design** tab with the corrected 20M-scale math, interactive comparison calculator, six-point architecture, and proposed (unbenchmarked) target SLAs.
 - **CSV Upload & Result Download** in the sidebar (`groups.csv`, `match_results.csv`, `group_summary.csv`, `pair_scores.csv`).
 
 ### 4. Run the automated test suite
@@ -212,17 +221,19 @@ Because ground-truth labels are unavailable, **no precision, recall, or F1 score
 
 ## Six-Point System Design: Scaling to 20M Listings + 100K New Listings/Day
 
-1. **Multi-Stage Blocking & ANN Retrieval (avoid $O(N^2)$ comparisons):**  
-   Partition the 20M catalog by normalized `(category, brand)` and add a lightweight secondary blocking index (MinHash/LSH on character/word n-grams + inverted index on extracted `model`/MPN tokens). For each of the 100K daily incoming listings, retrieve only the top *K* (e.g., 50–100) nearest candidates via **hybrid BM25 + dense bi-encoder embeddings stored in an ANN vector index (FAISS / HNSW / Qdrant / OpenSearch)**—turning ~20 trillion comparisons into ~5–10 million candidate checks per day.
+> **Note on estimates:** All latency, throughput, and routing percentages below are **proposed engineering targets**, *not* benchmarked production measurements. Only the 500-listing local Python results in the summary table above were directly executed in this repository.
+
+1. **Multi-Stage Blocking & ANN Retrieval (avoid naive linear scans over 20M):**  
+   Partition the 20M catalog by normalized `(category, brand)` and add a lightweight secondary blocking index (MinHash/LSH on character/word n-grams + inverted index on extracted `model`/MPN tokens). For each of the 100K daily incoming listings, retrieve only the top *K* = 50 nearest candidates via **hybrid BM25 + dense bi-encoder embeddings stored in an ANN vector index (FAISS / HNSW / Qdrant / OpenSearch)**—reducing **`100,000 × 20,000,000 = 2 trillion`** naive daily comparisons down to **`100,000 × 50 = 5 million`** candidate checks per day (**400,000×** reduction; **99.99975%** fewer comparisons).
 
 2. **Incremental Streaming Matching Pipeline (Kafka + Stateless Workers):**  
-   Instead of re-clustering all 20M listings daily, process the 100K new/updated listings as events on a **Kafka** topic consumed by horizontally scaled stateless workers (normalize → extract attributes → retrieve top-*K* candidates → score → check cluster constraints). This keeps median match latency under ~100–300 ms per listing while reserving periodic batch sweeps only for catalog schema updates or model retraining.
+   Instead of re-clustering all 20M listings daily, process the 100K new/updated listings as events on a **Kafka** topic consumed by horizontally scaled stateless workers (normalize → extract attributes → retrieve top-*K* candidates → score → check cluster constraints). **Proposed targets (not benchmarked):** ~1.2 listings/sec average daily throughput (~10–25 listings/sec peak burst headroom) and median match latency under ~100–300 ms per listing, while reserving periodic batch sweeps only for catalog schema updates or model retraining.
 
 3. **Canonical Product Graph & Incremental Constraint-Aware Clustering:**  
    Store resolved product entities in a **canonical SKU catalog** (PostgreSQL / CockroachDB + Redis cache for hot attribute signatures) with **representative centroids/attribute profiles** per group. An incoming listing compares against candidate group profiles *and* checks group-level must-not-link attribute constraints (condition, pack size, RAM/storage, wattage, size) before joining—preserving complete-linkage guarantees without re-evaluating every historical pair. Handle retroactive splits/merges with an immutable event log and group-redirect mapping (`old_group_id → new_group_id`).
 
 4. **Two-Stage Tiered Scoring & Selective ML Escalation:**  
-   Use fast deterministic rules + sparse TF-IDF/attribute matching (Stage 1) to auto-resolve the ~85–90% obvious matches and obvious hard conflicts cheaply. Route only the ambiguous ~10–15% borderline candidates to a **lightweight gradient-boosted pairwise classifier (LightGBM/XGBoost)** trained on labeled pairs (incorporating text similarities, attribute flags, price quantiles, seller reliability, and image embedding cosine similarity). Keep a tiny fraction (<1–2%) of lowest-confidence decisions for human-in-the-loop review.
+   Use fast deterministic rules + sparse TF-IDF/attribute matching (Stage 1) to auto-resolve the majority of obvious matches and obvious hard conflicts cheaply (proposed target: ~85–90% resolved in Stage 1, not benchmarked). Route only ambiguous borderline candidates (proposed target: ~10–15%) to a **lightweight gradient-boosted pairwise classifier (LightGBM/XGBoost)** trained on labeled pairs (incorporating text similarities, attribute flags, price quantiles, seller reliability, and image embedding cosine similarity). Keep a small fraction (proposed target: <1–2%) of lowest-score decisions for human-in-the-loop review.
 
 5. **Distributed Storage, Sharding & Batch Re-indexing:**  
    Store raw listings, extracted attributes, and historical pair decisions in partitioned **columnar storage (Parquet/Iceberg on S3/GCS)** for cheap Spark/Ray batch backfills, threshold recalibration, and full-catalog deduplication sweeps. Shard the serving ANN index and entity database by `category` (and hot sub-brands) so writes and reads stay isolated and scale linearly.

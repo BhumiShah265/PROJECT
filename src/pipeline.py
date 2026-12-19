@@ -17,6 +17,118 @@ from .scorer import PairScore, score_candidate_pairs
 
 REQUIRED_COLUMNS = ["id", "seller", "brand", "category", "title", "details", "price"]
 
+MATCH_RESULTS_COLUMNS = [
+    "id",
+    "group_id",
+    "group_size",
+    "is_duplicate_group",
+    "seller",
+    "brand",
+    "category",
+    "title",
+    "details",
+    "price",
+    "normalized_text",
+    "extracted_model",
+    "extracted_compatible_with",
+    "extracted_ram",
+    "extracted_storage",
+    "extracted_color",
+    "raw_color",
+    "color_alias_kind",
+    "extracted_size",
+    "extracted_capacity",
+    "extracted_wattage",
+    "extracted_condition",
+    "extracted_pack_qty",
+    "product_type",
+    "attributes_summary",
+    "confidence",
+    "min_pair_confidence",
+    "needs_review",
+    "review_reasons",
+    "explanation",
+]
+
+GROUP_SUMMARY_COLUMNS = [
+    "group_id",
+    "canonical_product",
+    "brand",
+    "category",
+    "listing_count",
+    "seller_count",
+    "listing_ids",
+    "min_price",
+    "max_price",
+    "avg_price",
+    "price_spread",
+    "price_spread_pct",
+    "confidence",
+    "min_pair_confidence",
+    "needs_review",
+    "review_reasons",
+    "explanation",
+]
+
+PAIR_SCORES_COLUMNS = [
+    "id_a",
+    "id_b",
+    "group_a",
+    "group_b",
+    "same_group",
+    "word_tfidf",
+    "char_tfidf",
+    "fuzz_sort",
+    "fuzz_set",
+    "attr_match_ratio",
+    "text_score",
+    "confidence",
+    "is_conflict",
+    "is_match",
+    "conflicts",
+    "agreements",
+    "alias_notes",
+    "unknown_attrs",
+    "price_diff_pct",
+    "explanation",
+]
+
+
+def _ensure_empty_dtypes(
+    df: pd.DataFrame,
+    bool_cols: tuple[str, ...] = (),
+    float_cols: tuple[str, ...] = (),
+    int_cols: tuple[str, ...] = (),
+) -> pd.DataFrame:
+    """Assign predictable dtypes when a DataFrame has zero rows."""
+    if not df.empty:
+        return df
+    for col in bool_cols:
+        if col in df.columns:
+            df[col] = df[col].astype(bool)
+    for col in float_cols:
+        if col in df.columns:
+            df[col] = df[col].astype(float)
+    for col in int_cols:
+        if col in df.columns:
+            df[col] = df[col].astype("int64")
+    return df
+
+
+@dataclass
+class NewListingEvaluation:
+    """Structured result for testing a single incoming listing against a resolved catalog."""
+
+    outcome: str                     # "Match" | "Review" | "New Product"
+    outcome_reason: str
+    suggested_group_id: str | None
+    normalized_text: str
+    extracted_attributes: ProductAttributes
+    candidate_groups_df: pd.DataFrame
+    candidate_matches_df: pd.DataFrame
+    candidates_checked: int
+    total_catalog_listings: int
+
 
 @dataclass
 class PipelineResult:
@@ -153,7 +265,12 @@ def run_pipeline(
                 "explanation": cl.explanation,
             }
         )
-    match_results_df = pd.DataFrame(match_rows)
+    match_results_df = _ensure_empty_dtypes(
+        pd.DataFrame(match_rows, columns=MATCH_RESULTS_COLUMNS),
+        bool_cols=("is_duplicate_group", "needs_review"),
+        float_cols=("price", "confidence", "min_pair_confidence"),
+        int_cols=("group_size", "extracted_pack_qty"),
+    )
 
     # Build group_summary_df
     summary_rows: list[dict[str, Any]] = []
@@ -220,7 +337,12 @@ def run_pipeline(
                 "explanation": cl.explanation,
             }
         )
-    group_summary_df = pd.DataFrame(summary_rows)
+    group_summary_df = _ensure_empty_dtypes(
+        pd.DataFrame(summary_rows, columns=GROUP_SUMMARY_COLUMNS),
+        bool_cols=("needs_review",),
+        float_cols=("min_price", "max_price", "avg_price", "price_spread", "price_spread_pct", "confidence", "min_pair_confidence"),
+        int_cols=("listing_count", "seller_count"),
+    )
 
     # Build pair_scores_df
     pair_rows: list[dict[str, Any]] = []
@@ -249,14 +371,18 @@ def run_pipeline(
                 "explanation": ps.explanation,
             }
         )
-    pair_scores_df = pd.DataFrame(pair_rows)
+    pair_scores_df = _ensure_empty_dtypes(
+        pd.DataFrame(pair_rows, columns=PAIR_SCORES_COLUMNS),
+        bool_cols=("same_group", "is_conflict", "is_match"),
+        float_cols=("word_tfidf", "char_tfidf", "fuzz_sort", "fuzz_set", "attr_match_ratio", "text_score", "confidence", "price_diff_pct"),
+    )
 
     multi_groups = int((group_summary_df["listing_count"] > 1).sum())
     singleton_groups = int((group_summary_df["listing_count"] == 1).sum())
     review_groups = int(group_summary_df["needs_review"].sum())
     multi_df = group_summary_df[group_summary_df["listing_count"] > 1]
-    avg_multi_conf = float(multi_df["confidence"].mean()) if not multi_df.empty else 1.0
-    avg_all_conf = float(group_summary_df["confidence"].mean()) if not group_summary_df.empty else 1.0
+    avg_multi_conf = round(float(multi_df["confidence"].mean()), 4) if not multi_df.empty else None
+    avg_all_conf = round(float(group_summary_df["confidence"].mean()), 4) if not group_summary_df.empty else None
 
     summary = {
         "total_listings": n,
@@ -266,8 +392,8 @@ def run_pipeline(
         "listings_in_multi_groups": int(multi_df["listing_count"].sum()) if not multi_df.empty else 0,
         "duplicate_listings_collapsed": n - len(clusters),
         "review_flagged_groups": review_groups,
-        "avg_confidence_all_groups": round(avg_all_conf, 4),
-        "avg_confidence_multi_groups": round(avg_multi_conf, 4),
+        "avg_confidence_all_groups": avg_all_conf,
+        "avg_confidence_multi_groups": avg_multi_conf,
         "blocked_transitive_merges": blocked_transitives,
         "total_possible_pairs": blocking_stats.total_possible_pairs,
         "candidate_pairs_evaluated": blocking_stats.candidate_pairs,
@@ -313,3 +439,346 @@ def save_outputs(
         "group_summary_csv": summary_path,
         "pair_scores_csv": pairs_path,
     }
+
+
+CANDIDATE_GROUP_COLUMNS = [
+    "group_id",
+    "canonical_product",
+    "group_size",
+    "best_heuristic_score",
+    "min_member_score",
+    "avg_member_score",
+    "has_conflict",
+    "conflicting_attributes",
+    "unknown_attributes",
+    "alias_notes",
+    "price_spread_pct",
+    "group_outcome",
+]
+
+CANDIDATE_MATCH_COLUMNS = [
+    "id",
+    "group_id",
+    "seller",
+    "title",
+    "price",
+    "heuristic_score",
+    "text_score",
+    "attr_match_ratio",
+    "is_conflict",
+    "conflicts",
+    "agreements",
+    "unknown_attrs",
+    "alias_notes",
+    "price_diff_pct",
+    "explanation",
+]
+
+
+def evaluate_new_listing(
+    catalog_df: pd.DataFrame,
+    title: str,
+    brand: str = "",
+    category: str = "",
+    specifications: str = "",
+    price: float | None = None,
+    catalog_result: PipelineResult | None = None,
+    match_threshold: float = 0.72,
+    review_threshold: float = 0.88,
+    price_spread_review_pct: float = 30.0,
+    top_k: int = 10,
+) -> NewListingEvaluation:
+    """Evaluate one hypothetical incoming listing against an existing catalog without mutating groups.
+
+    Uses the exact same normalization, attribute extraction, compatible (category, brand)
+    blocking, hybrid TF-IDF + RapidFuzz + conflict scoring, and complete-linkage rules
+    as ``run_pipeline``.
+    """
+    data = validate_input_df(catalog_df)
+    resolved = catalog_result or run_pipeline(
+        df=data,
+        match_threshold=match_threshold,
+        review_threshold=review_threshold,
+        price_spread_review_pct=price_spread_review_pct,
+    )
+
+    canonical_brands = {
+        normalize_brand(b) for b in data["brand"].tolist() if normalize_brand(b)
+    }
+    brand_typo_map = build_brand_typo_map(canonical_brands)
+
+    norm_records: list[dict[str, str]] = []
+    attrs_list: list[ProductAttributes] = []
+    for row in data.itertuples(index=False):
+        norm = normalize_listing_fields(
+            title=row.title,
+            details=row.details,
+            brand=row.brand,
+            category=row.category,
+            canonical_brands=canonical_brands,
+            brand_typo_map=brand_typo_map,
+        )
+        norm_records.append(norm)
+        attrs_list.append(extract_attributes(norm))
+
+    new_norm = normalize_listing_fields(
+        title=str(title or "").strip(),
+        details=str(specifications or "").strip(),
+        brand=str(brand or "").strip(),
+        category=str(category or "").strip(),
+        canonical_brands=canonical_brands,
+        brand_typo_map=brand_typo_map,
+    )
+    new_attr = extract_attributes(new_norm)
+
+    empty_groups = _ensure_empty_dtypes(
+        pd.DataFrame(columns=CANDIDATE_GROUP_COLUMNS),
+        bool_cols=("has_conflict",),
+        float_cols=("best_heuristic_score", "min_member_score", "avg_member_score", "price_spread_pct"),
+        int_cols=("group_size",),
+    )
+    empty_matches = _ensure_empty_dtypes(
+        pd.DataFrame(columns=CANDIDATE_MATCH_COLUMNS),
+        bool_cols=("is_conflict",),
+        float_cols=("price", "heuristic_score", "text_score", "attr_match_ratio", "price_diff_pct"),
+    )
+
+    n = len(data)
+    if n == 0:
+        return NewListingEvaluation(
+            outcome="New Product",
+            outcome_reason="Catalog is empty; no existing listings are available to compare against.",
+            suggested_group_id=None,
+            normalized_text=new_norm["norm_combined"],
+            extracted_attributes=new_attr,
+            candidate_groups_df=empty_groups,
+            candidate_matches_df=empty_matches,
+            candidates_checked=0,
+            total_catalog_listings=0,
+        )
+
+    # Mirror src/blocker.py compatibility rules for the incoming listing
+    new_brand = new_attr.brand.strip()
+    new_cat = new_attr.category.strip() or "unknown"
+    candidate_pairs: list[tuple[int, int]] = []
+    new_idx = n
+    for i, cat_attr in enumerate(attrs_list):
+        c_brand = cat_attr.brand.strip()
+        c_cat = cat_attr.category.strip() or "unknown"
+        if c_cat != new_cat:
+            continue
+        if not new_brand or not c_brand or c_brand == new_brand:
+            candidate_pairs.append((i, new_idx))
+
+    if not candidate_pairs:
+        return NewListingEvaluation(
+            outcome="New Product",
+            outcome_reason=(
+                f"No compatible catalog listings found in block "
+                f"(category='{new_cat}', brand='{new_brand or 'missing'}')."
+            ),
+            suggested_group_id=None,
+            normalized_text=new_norm["norm_combined"],
+            extracted_attributes=new_attr,
+            candidate_groups_df=empty_groups,
+            candidate_matches_df=empty_matches,
+            candidates_checked=0,
+            total_catalog_listings=n,
+        )
+
+    new_price = (
+        float(price)
+        if price is not None and np.isfinite(float(price))
+        else float("nan")
+    )
+    all_texts = [rec["norm_combined"] for rec in norm_records] + [new_norm["norm_combined"]]
+    all_attrs = attrs_list + [new_attr]
+    all_prices = [float(p) if pd.notna(p) else float("nan") for p in data["price"].tolist()] + [new_price]
+
+    scores = score_candidate_pairs(
+        norm_texts=all_texts,
+        attrs_list=all_attrs,
+        prices=all_prices,
+        pairs=candidate_pairs,
+        match_threshold=match_threshold,
+    )
+
+    gid_by_idx = resolved.groups_df["group_id"].tolist()
+    group_meta = resolved.group_summary_df.set_index("group_id")
+
+    match_rows: list[dict[str, Any]] = []
+    scores_by_group: dict[str, list[PairScore]] = {}
+    for ps in scores:
+        cat_i = ps.idx_a
+        gid = gid_by_idx[cat_i]
+        scores_by_group.setdefault(gid, []).append(ps)
+        row = data.iloc[cat_i]
+        match_rows.append(
+            {
+                "id": row["id"],
+                "group_id": gid,
+                "seller": row["seller"],
+                "title": row["title"],
+                "price": row["price"],
+                "heuristic_score": ps.confidence,
+                "text_score": ps.text_score,
+                "attr_match_ratio": ps.attr_match_ratio,
+                "is_conflict": ps.is_conflict,
+                "conflicts": "; ".join(ps.conflicts),
+                "agreements": "; ".join(ps.agreements),
+                "unknown_attrs": "; ".join(ps.unknown_attrs),
+                "alias_notes": "; ".join(ps.alias_notes),
+                "price_diff_pct": ps.price_diff_pct,
+                "explanation": ps.explanation,
+            }
+        )
+
+    matches_df = pd.DataFrame(match_rows, columns=CANDIDATE_MATCH_COLUMNS)
+    matches_df = matches_df.sort_values(
+        ["is_conflict", "heuristic_score", "text_score"],
+        ascending=[True, False, False],
+    ).reset_index(drop=True)
+
+    # Evaluate complete-linkage compatibility against every touched catalog group
+    near_miss_floor = max(0.0, match_threshold - 0.14)
+    group_rows: list[dict[str, Any]] = []
+    for gid, g_scores in scores_by_group.items():
+        if gid not in group_meta.index:
+            continue
+        meta = group_meta.loc[gid]
+        member_count = int(meta["listing_count"])
+        scored_count = len(g_scores)
+        has_conflict = any(ps.is_conflict for ps in g_scores)
+        all_members_scored = scored_count == member_count
+
+        all_conflicts = sorted({c for ps in g_scores for c in ps.conflicts})
+        all_unknowns = sorted({u for ps in g_scores for u in ps.unknown_attrs})
+        all_aliases = sorted({a for ps in g_scores for a in ps.alias_notes})
+        best_score = float(max(ps.confidence for ps in g_scores))
+        min_score = float(min(ps.confidence for ps in g_scores))
+        avg_score = float(np.mean([ps.confidence for ps in g_scores]))
+
+        member_prices = resolved.match_results_df.loc[
+            resolved.match_results_df["group_id"] == gid, "price"
+        ].dropna().astype(float).tolist()
+        if np.isfinite(new_price):
+            member_prices.append(new_price)
+        spread_pct = (
+            (max(member_prices) - min(member_prices)) / max(member_prices) * 100.0
+            if len(member_prices) >= 2 and max(member_prices) > 0
+            else 0.0
+        )
+
+        has_shade_alias = any("shade alias" in a for a in all_aliases)
+        if has_conflict:
+            group_outcome = "Conflict (Blocked)"
+        elif all_members_scored and min_score >= match_threshold:
+            if (
+                min_score < review_threshold
+                or has_shade_alias
+                or all_unknowns
+                or spread_pct > price_spread_review_pct
+            ):
+                group_outcome = "Review"
+            else:
+                group_outcome = "Match"
+        elif best_score >= near_miss_floor:
+            group_outcome = "Review"
+        else:
+            group_outcome = "Below Threshold"
+
+        group_rows.append(
+            {
+                "group_id": gid,
+                "canonical_product": str(meta["canonical_product"]),
+                "group_size": member_count,
+                "best_heuristic_score": round(best_score, 4),
+                "min_member_score": round(min_score, 4),
+                "avg_member_score": round(avg_score, 4),
+                "has_conflict": has_conflict,
+                "conflicting_attributes": "; ".join(all_conflicts),
+                "unknown_attributes": "; ".join(all_unknowns),
+                "alias_notes": "; ".join(all_aliases),
+                "price_spread_pct": round(spread_pct, 2),
+                "group_outcome": group_outcome,
+            }
+        )
+
+    groups_eval_df = _ensure_empty_dtypes(
+        pd.DataFrame(group_rows, columns=CANDIDATE_GROUP_COLUMNS),
+        bool_cols=("has_conflict",),
+        float_cols=("best_heuristic_score", "min_member_score", "avg_member_score", "price_spread_pct"),
+        int_cols=("group_size",),
+    )
+    if not groups_eval_df.empty:
+        rank_map = {"Match": 0, "Review": 1, "Below Threshold": 2, "Conflict (Blocked)": 3}
+        groups_eval_df["_rank"] = groups_eval_df["group_outcome"].map(rank_map).fillna(9)
+        groups_eval_df = (
+            groups_eval_df.sort_values(
+                ["_rank", "min_member_score", "best_heuristic_score"],
+                ascending=[True, False, False],
+            )
+            .drop(columns=["_rank"])
+            .reset_index(drop=True)
+        )
+
+    # Determine overall outcome for the incoming listing
+    match_groups = groups_eval_df[groups_eval_df["group_outcome"] == "Match"]
+    review_groups = groups_eval_df[groups_eval_df["group_outcome"] == "Review"]
+    conflict_groups = groups_eval_df[groups_eval_df["group_outcome"] == "Conflict (Blocked)"]
+
+    if not match_groups.empty:
+        top_g = match_groups.iloc[0]
+        outcome = "Match"
+        suggested_gid = str(top_g["group_id"])
+        outcome_reason = (
+            f"Matches all {int(top_g['group_size'])} listing(s) in {suggested_gid} "
+            f"({top_g['canonical_product']}) with min heuristic score "
+            f"{top_g['min_member_score']:.2f} (≥ {review_threshold:.2f} review threshold) "
+            f"and zero conflicts or unknown attributes."
+        )
+    elif not review_groups.empty:
+        top_g = review_groups.iloc[0]
+        outcome = "Review"
+        suggested_gid = str(top_g["group_id"])
+        reasons: list[str] = []
+        if float(top_g["min_member_score"]) < match_threshold:
+            reasons.append(f"near-miss best score {top_g['best_heuristic_score']:.2f} (< {match_threshold:.2f})")
+        elif float(top_g["min_member_score"]) < review_threshold:
+            reasons.append(f"borderline min score {top_g['min_member_score']:.2f} (< {review_threshold:.2f})")
+        if "shade alias" in str(top_g["alias_notes"]):
+            reasons.append("color shade alias")
+        if str(top_g["unknown_attributes"]).strip():
+            reasons.append(f"unknown attrs ({top_g['unknown_attributes']})")
+        if float(top_g["price_spread_pct"]) > price_spread_review_pct:
+            reasons.append(f"price spread {top_g['price_spread_pct']:.1f}% > {price_spread_review_pct:.0f}%")
+        reason_text = ", ".join(reasons) if reasons else "requires human confirmation"
+        outcome_reason = (
+            f"Potential candidate {suggested_gid} ({top_g['canonical_product']}) flagged for review: {reason_text}."
+        )
+    else:
+        outcome = "New Product"
+        suggested_gid = None
+        if not conflict_groups.empty:
+            outcome_reason = (
+                f"Checked {len(candidate_pairs)} compatible candidate(s); "
+                f"{len(conflict_groups)} candidate group(s) were blocked by hard attribute conflicts "
+                f"and no non-conflicting group met the near-miss threshold ({near_miss_floor:.2f})."
+            )
+        else:
+            outcome_reason = (
+                f"Checked {len(candidate_pairs)} compatible candidate(s); none met the "
+                f"near-miss heuristic threshold ({near_miss_floor:.2f})."
+            )
+
+    return NewListingEvaluation(
+        outcome=outcome,
+        outcome_reason=outcome_reason,
+        suggested_group_id=suggested_gid,
+        normalized_text=new_norm["norm_combined"],
+        extracted_attributes=new_attr,
+        candidate_groups_df=groups_eval_df.head(top_k).reset_index(drop=True),
+        candidate_matches_df=matches_df.head(max(top_k * 2, 20)).reset_index(drop=True),
+        candidates_checked=len(candidate_pairs),
+        total_catalog_listings=n,
+    )
