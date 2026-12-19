@@ -1823,10 +1823,10 @@ with tab_inspector:
         id_set = set(id_options)
         raw_by_id = raw_df.assign(_id_str=raw_df["id"].astype(str)).drop_duplicates(subset=["_id_str"]).set_index("_id_str")
 
-        if "inspector_id_a" not in st.session_state or st.session_state["inspector_id_a"] not in id_set:
-            st.session_state["inspector_id_a"] = id_options[0]
-        if "inspector_id_b" not in st.session_state or st.session_state["inspector_id_b"] not in id_set:
-            st.session_state["inspector_id_b"] = id_options[1]
+        if "inspector_select_a" not in st.session_state or st.session_state["inspector_select_a"] not in id_set:
+            st.session_state["inspector_select_a"] = id_options[0]
+        if "inspector_select_b" not in st.session_state or st.session_state["inspector_select_b"] not in id_set:
+            st.session_state["inspector_select_b"] = id_options[1]
 
         # Build challenging preset buttons dynamically from the active dataset
         preset_candidates: list[tuple[str, str, str]] = [
@@ -1853,8 +1853,8 @@ with tab_inspector:
             for idx_p, (p_label, p_a, p_b) in enumerate(available_presets):
                 with pcols[idx_p]:
                     if st.button(p_label, key=f"insp_preset_{idx_p}", width="stretch"):
-                        st.session_state["inspector_id_a"] = p_a
-                        st.session_state["inspector_id_b"] = p_b
+                        st.session_state["inspector_select_a"] = p_a
+                        st.session_state["inspector_select_b"] = p_b
                         st.rerun()
 
         sel_c1, sel_c2, sel_c3 = st.columns([1.2, 1.2, 1.0], gap="medium")
@@ -1862,20 +1862,16 @@ with tab_inspector:
             chosen_a = st.selectbox(
                 "Listing A ID",
                 options=id_options,
-                index=id_options.index(st.session_state["inspector_id_a"]),
                 format_func=lambda lid: f"{lid} · {str(raw_by_id.loc[lid, 'title'])[:52]}",
                 key="inspector_select_a",
             )
-            st.session_state["inspector_id_a"] = chosen_a
         with sel_c2:
             chosen_b = st.selectbox(
                 "Listing B ID",
                 options=id_options,
-                index=id_options.index(st.session_state["inspector_id_b"]),
                 format_func=lambda lid: f"{lid} · {str(raw_by_id.loc[lid, 'title'])[:52]}",
                 key="inspector_select_b",
             )
-            st.session_state["inspector_id_b"] = chosen_b
         with sel_c3:
             st.markdown("<div style='height:1.55rem;'></div>", unsafe_allow_html=True)
             what_if_mode = st.toggle(
