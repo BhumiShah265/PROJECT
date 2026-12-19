@@ -1,0 +1,18 @@
+{
+  "total_listings": 500,
+  "distinct_product_groups": 168,
+  "multi_listing_groups": 129,
+  "singleton_groups": 39,
+  "listings_in_multi_groups": 461,
+  "duplicate_listings_collapsed": 332,
+  "review_flagged_groups": 6,
+  "avg_confidence_all_groups": 0.9807,
+  "avg_confidence_multi_groups": 0.9748,
+  "blocked_transitive_merges": 0,
+  "total_possible_pairs": 124750,
+  "candidate_pairs_evaluated": 13801,
+  "blocking_reduction_pct": 88.94,
+  "num_blocks": 14,
+  "match_threshold": 0.72,
+  "review_threshold": 0.88
+}
